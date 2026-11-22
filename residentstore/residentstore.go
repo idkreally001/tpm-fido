@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/psanford/tpm-fido/internal/encstore"
 )
 
 type Credential struct {
@@ -28,6 +30,7 @@ type Credential struct {
 
 type Store struct {
 	path string
+	key  []byte
 	mu   sync.Mutex
 	// creds indexed by rpId, most-recently-created last.
 	creds map[string][]Credential
@@ -46,6 +49,10 @@ func defaultPath() (string, error) {
 }
 
 func Open(path string) (*Store, error) {
+	return OpenWithKey(path, nil)
+}
+
+func OpenWithKey(path string, key []byte) (*Store, error) {
 	if path == "" {
 		var err error
 		path, err = defaultPath()
@@ -56,18 +63,23 @@ func Open(path string) (*Store, error) {
 
 	s := &Store{
 		path:  path,
+		key:   append([]byte(nil), key...),
 		creds: make(map[string][]Credential),
 	}
 
-	f, err := os.Open(path)
+	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return s, nil
 	} else if err != nil {
 		return nil, fmt.Errorf("open resident store: %w", err)
 	}
-	defer f.Close()
 
-	if err := json.NewDecoder(f).Decode(&s.creds); err != nil {
+	plain, err := encstore.Open(s.key, raw)
+	if err != nil {
+		return nil, fmt.Errorf("open resident store: %w", err)
+	}
+
+	if err := json.Unmarshal(plain, &s.creds); err != nil {
 		return nil, fmt.Errorf("decode resident store: %w", err)
 	}
 
@@ -79,21 +91,20 @@ func (s *Store) persistLocked() error {
 		return fmt.Errorf("mkdir resident store dir: %w", err)
 	}
 
-	tmp := s.path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	plain, err := json.MarshalIndent(s.creds, "", "  ")
 	if err != nil {
-		return fmt.Errorf("create resident store tmp: %w", err)
-	}
-
-	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(s.creds); err != nil {
-		f.Close()
 		return fmt.Errorf("encode resident store: %w", err)
 	}
+	plain = append(plain, '\n')
 
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close resident store tmp: %w", err)
+	out, err := encstore.Seal(s.key, plain)
+	if err != nil {
+		return fmt.Errorf("seal resident store: %w", err)
+	}
+
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return fmt.Errorf("write resident store tmp: %w", err)
 	}
 
 	return os.Rename(tmp, s.path)

@@ -12,10 +12,12 @@ import (
 // package types aren't importable and pulling in the whole daemon just for
 // this struct isn't worth it.
 type credentialInfo struct {
-	CredentialID string `json:"credential_id"`
-	RPID         string `json:"rp_id"`
-	UserName     string `json:"user_name"`
-	SignCount    uint32 `json:"sign_count"`
+	CredentialID    string `json:"credential_id"`
+	RPID            string `json:"rp_id"`
+	UserName        string `json:"user_name"`
+	UserDisplayName string `json:"user_display_name,omitempty"`
+	CredProtect     int    `json:"cred_protect,omitempty"`
+	SignCount       uint32 `json:"sign_count"`
 }
 
 type pinStatus struct {
@@ -247,10 +249,24 @@ func (a *app) refreshCreds() {
 	clearListBox(a.credList)
 	for _, c := range creds {
 		label := c.UserName
+		if c.UserDisplayName != "" && c.UserDisplayName != c.UserName {
+			if label != "" {
+				label = fmt.Sprintf("%s (%s)", c.UserDisplayName, c.UserName)
+			} else {
+				label = c.UserDisplayName
+			}
+		}
 		if label == "" {
 			label = "(no username)"
 		}
-		row, _ := gtk.LabelNew(fmt.Sprintf("%s  [used %d times]", label, c.SignCount))
+		cpTag := ""
+		switch c.CredProtect {
+		case 2:
+			cpTag = "  [UV for passkey]"
+		case 3:
+			cpTag = "  [UV required]"
+		}
+		row, _ := gtk.LabelNew(fmt.Sprintf("%s%s  [used %d times]", label, cpTag, c.SignCount))
 		row.SetHAlign(gtk.ALIGN_START)
 		row.SetMarginStart(4)
 		row.SetMarginEnd(4)

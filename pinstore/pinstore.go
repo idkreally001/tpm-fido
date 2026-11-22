@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/psanford/tpm-fido/internal/encstore"
 )
 
 const maxRetries = 8
@@ -21,6 +23,7 @@ type state struct {
 
 type Store struct {
 	path string
+	key  []byte
 	mu   sync.Mutex
 	s    state
 }
@@ -38,6 +41,10 @@ func defaultPath() (string, error) {
 }
 
 func Open(path string) (*Store, error) {
+	return OpenWithKey(path, nil)
+}
+
+func OpenWithKey(path string, key []byte) (*Store, error) {
 	if path == "" {
 		var err error
 		path, err = defaultPath()
@@ -46,17 +53,25 @@ func Open(path string) (*Store, error) {
 		}
 	}
 
-	s := &Store{path: path, s: state{RetriesLeft: maxRetries}}
+	s := &Store{
+		path: path,
+		key:  append([]byte(nil), key...),
+		s:    state{RetriesLeft: maxRetries},
+	}
 
-	f, err := os.Open(path)
+	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return s, nil
 	} else if err != nil {
 		return nil, fmt.Errorf("open pin store: %w", err)
 	}
-	defer f.Close()
 
-	if err := json.NewDecoder(f).Decode(&s.s); err != nil {
+	plain, err := encstore.Open(s.key, raw)
+	if err != nil {
+		return nil, fmt.Errorf("open pin store: %w", err)
+	}
+
+	if err := json.Unmarshal(plain, &s.s); err != nil {
 		return nil, fmt.Errorf("decode pin store: %w", err)
 	}
 
@@ -68,21 +83,20 @@ func (s *Store) persistLocked() error {
 		return fmt.Errorf("mkdir pin store dir: %w", err)
 	}
 
-	tmp := s.path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	plain, err := json.MarshalIndent(s.s, "", "  ")
 	if err != nil {
-		return fmt.Errorf("create pin store tmp: %w", err)
-	}
-
-	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(s.s); err != nil {
-		f.Close()
 		return fmt.Errorf("encode pin store: %w", err)
 	}
+	plain = append(plain, '\n')
 
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close pin store tmp: %w", err)
+	out, err := encstore.Seal(s.key, plain)
+	if err != nil {
+		return fmt.Errorf("seal pin store: %w", err)
+	}
+
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return fmt.Errorf("write pin store tmp: %w", err)
 	}
 
 	return os.Rename(tmp, s.path)

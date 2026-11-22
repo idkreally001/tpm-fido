@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"sort"
 
 	"github.com/psanford/tpm-fido/pinprotocol"
 )
@@ -46,10 +47,12 @@ type setInternalUVParams struct {
 }
 
 type CredentialInfo struct {
-	CredentialID string `json:"credential_id"` // base64
-	RPID         string `json:"rp_id"`
-	UserName     string `json:"user_name"`
-	SignCount    uint32 `json:"sign_count"`
+	CredentialID    string `json:"credential_id"` // base64
+	RPID            string `json:"rp_id"`
+	UserName        string `json:"user_name"`
+	UserDisplayName string `json:"user_display_name,omitempty"`
+	CredProtect     int    `json:"cred_protect,omitempty"`
+	SignCount       uint32 `json:"sign_count"`
 }
 
 type PINStatusResult struct {
@@ -77,7 +80,9 @@ type changePINParams struct {
 func (s *server) handleCtlRequest(method string, params json.RawMessage) (interface{}, error) {
 	switch method {
 	case MethodListRPs:
-		return s.resident.RPIDs(), nil
+		rpIDs := s.resident.RPIDs()
+		sort.Strings(rpIDs)
+		return rpIDs, nil
 
 	case MethodListCreds:
 		var p struct {
@@ -90,10 +95,12 @@ func (s *server) handleCtlRequest(method string, params json.RawMessage) (interf
 		out := make([]CredentialInfo, 0, len(creds))
 		for _, c := range creds {
 			out = append(out, CredentialInfo{
-				CredentialID: b64(c.CredentialID),
-				RPID:         c.RPID,
-				UserName:     c.UserName,
-				SignCount:    c.SignCount,
+				CredentialID:    b64(c.CredentialID),
+				RPID:            c.RPID,
+				UserName:        c.UserName,
+				UserDisplayName: c.UserDisplayName,
+				CredProtect:     c.CredProtect,
+				SignCount:       c.SignCount,
 			})
 		}
 		return out, nil

@@ -29,6 +29,7 @@ import (
 	"github.com/psanford/tpm-fido/tpm"
 	"github.com/psanford/tpm-fido/uvconfig"
 	"github.com/psanford/tpm-fido/uvmethod"
+	"github.com/psanford/tpm-fido/uvmethod/fprintd"
 	"github.com/psanford/tpm-fido/uvmethod/pinverifier"
 )
 
@@ -38,6 +39,7 @@ var residentStorePath = flag.String("resident-store", "", "path to resident (dis
 var pinStorePath = flag.String("pin-store", "", "path to PIN hash/retry-counter store; defaults to $XDG_CONFIG_HOME/tpm-fido/pin-state.json")
 var ctlSocketPath = flag.String("ctl-socket", "", "path to the local control-socket used by companion tools (e.g. a tray app); defaults to $XDG_RUNTIME_DIR/tpm-fido.sock")
 var uvConfigPath = flag.String("uv-config", "", "path to the user-toggle store (internal-UV/Hello mode); defaults to $XDG_CONFIG_HOME/tpm-fido/uv-config.json")
+var uvMethod = flag.String("uv-method", "auto", "internal UV backend: auto|pin|fprintd")
 var noTray = flag.Bool("no-tray", false, "don't launch the tpm-fido-tray companion UI (it's launched by default once tpm-fido-tray is found on PATH)")
 
 func main() {
@@ -190,13 +192,18 @@ func newServer() *server {
 		s.signer = signer
 	}
 
-	resident, err := residentstore.Open(*residentStorePath)
+	storageKey, err := s.signer.StorageKey()
+	if err != nil {
+		log.Printf("warning: failed to derive storage key (%s); using unencrypted stores", err)
+	}
+
+	resident, err := residentstore.OpenWithKey(*residentStorePath, storageKey)
 	if err != nil {
 		panic(err)
 	}
 	s.resident = resident
 
-	pins, err := pinstore.Open(*pinStorePath)
+	pins, err := pinstore.OpenWithKey(*pinStorePath, storageKey)
 	if err != nil {
 		panic(err)
 	}
@@ -214,12 +221,23 @@ func newServer() *server {
 	}
 	s.uvcfg = uvcfg
 
-	s.uvVerifier = pinverifier.New(s.pe, s.pins)
+	pinVerifier := pinverifier.New(s.pe, s.pins)
+	if *uvMethod == "pin" {
+		s.uvVerifier = pinVerifier
+	} else {
+		s.uvVerifier = fprintd.New(pinVerifier)
+	}
 
 	return &s
 }
 
 func (s *server) run() {
+	lockFile, err := acquireInstanceLock()
+	if err != nil {
+		log.Fatalf("%s", err)
+	}
+	defer lockFile.Close()
+
 	ctx := context.Background()
 
 	if pinentry.FindPinentryGUIPath() == "" {
