@@ -109,18 +109,20 @@ const (
 
 type pinTokenState struct {
 	value       []byte
+	protocol    int
 	permissions int
 	rpID        string
 	expiresAt   time.Time
 }
 
-func (s *server) setPinToken(tok []byte, permissions int, rpID string) {
+func (s *server) setPinToken(tok []byte, protocol, permissions int, rpID string) {
 	s.pinTokenMu.Lock()
 	if len(tok) == 0 {
 		s.pinToken = pinTokenState{}
 	} else {
 		s.pinToken = pinTokenState{
 			value:       append([]byte(nil), tok...),
+			protocol:    protocol,
 			permissions: permissions,
 			rpID:        rpID,
 			expiresAt:   time.Now().Add(pinTokenTTL),
@@ -130,7 +132,7 @@ func (s *server) setPinToken(tok []byte, permissions int, rpID string) {
 }
 
 func (s *server) clearPinToken() {
-	s.setPinToken(nil, 0, "")
+	s.setPinToken(nil, 0, 0, "")
 }
 
 func (s *server) getPinToken() pinTokenState {
@@ -152,6 +154,7 @@ type getAssertionCursor struct {
 	userVerified     bool
 	userPresence     bool
 	hmacSharedSecret []byte
+	hmacProtocol     int
 	hmacSalt1        []byte
 	hmacSalt2        []byte
 	creds            []residentstore.Credential

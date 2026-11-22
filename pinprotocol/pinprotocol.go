@@ -14,12 +14,21 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"io"
+	"sync"
+
+	"golang.org/x/crypto/hkdf"
 )
 
-// KeyAgreement holds this authenticator's per-boot ECDH keypair. Protocol 1
-// reuses the same authenticator keypair across all platform key-agreement
-// requests (unlike Protocol 2, which regenerates per getKeyAgreement call).
+const (
+	ProtocolOne = 1
+	ProtocolTwo = 2
+)
+
+// KeyAgreement holds this authenticator's ECDH keypair. Protocol 1 reuses the
+// same keypair across requests; Protocol 2 regenerates per getKeyAgreement call.
 type KeyAgreement struct {
+	mu   sync.RWMutex
 	priv *ecdh.PrivateKey
 }
 
@@ -31,19 +40,41 @@ func NewKeyAgreement() (*KeyAgreement, error) {
 	return &KeyAgreement{priv: priv}, nil
 }
 
+// Regenerate replaces the ECDH keypair with a fresh one (required by Protocol 2
+// on each getKeyAgreement request).
+func (k *KeyAgreement) Regenerate() error {
+	priv, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	k.mu.Lock()
+	k.priv = priv
+	k.mu.Unlock()
+	return nil
+}
+
 // PublicKeyXY returns the uncompressed public key's X and Y coordinates,
 // for encoding as a COSE_Key in the getKeyAgreement response.
 func (k *KeyAgreement) PublicKeyXY() (x, y []byte) {
+	k.mu.RLock()
 	raw := k.priv.PublicKey().Bytes() // uncompressed point: 0x04 || X || Y
+	k.mu.RUnlock()
 	x = raw[1:33]
 	y = raw[33:65]
 	return x, y
 }
 
-// SharedSecret performs ECDH with the platform's public key (given as raw
-// X/Y coordinates from its COSE_Key) and derives the Protocol One shared
-// secret: SHA-256(Z), where Z is the ECDH shared point's X coordinate.
+// SharedSecret performs ECDH with the platform's public key and derives the
+// Protocol One shared secret: SHA-256(Z).
 func (k *KeyAgreement) SharedSecret(peerX, peerY []byte) ([]byte, error) {
+	return k.SharedSecretForProtocol(ProtocolOne, peerX, peerY)
+}
+
+// SharedSecretForProtocol performs ECDH with the platform's public key and
+// derives the shared secret for the given CTAP2 PIN/UV Auth Protocol (1 or 2).
+// Protocol 1 returns 32 bytes (SHA-256(Z)); Protocol 2 returns 64 bytes
+// (hmacKey || aesKey derived via HKDF-SHA-256).
+func (k *KeyAgreement) SharedSecretForProtocol(proto int, peerX, peerY []byte) ([]byte, error) {
 	if len(peerX) != 32 || len(peerY) != 32 {
 		return nil, errors.New("invalid peer public key coordinates")
 	}
@@ -58,13 +89,32 @@ func (k *KeyAgreement) SharedSecret(peerX, peerY []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	z, err := k.priv.ECDH(peerPub)
+	k.mu.RLock()
+	priv := k.priv
+	k.mu.RUnlock()
+
+	z, err := priv.ECDH(peerPub)
 	if err != nil {
 		return nil, err
 	}
 
-	sum := sha256.Sum256(z)
-	return sum[:], nil
+	switch proto {
+	case ProtocolOne:
+		sum := sha256.Sum256(z)
+		return sum[:], nil
+	case ProtocolTwo:
+		salt := make([]byte, 32)
+		out := make([]byte, 64)
+		if _, err := io.ReadFull(hkdf.New(sha256.New, z, salt, []byte("CTAP2 HMAC key")), out[:32]); err != nil {
+			return nil, err
+		}
+		if _, err := io.ReadFull(hkdf.New(sha256.New, z, salt, []byte("CTAP2 AES key")), out[32:64]); err != nil {
+			return nil, err
+		}
+		return out, nil
+	default:
+		return nil, errors.New("unsupported pinUvAuthProtocol")
+	}
 }
 
 // Decrypt reverses Encrypt: AES-256-CBC with a zero IV, no padding (CTAP2
@@ -126,4 +176,83 @@ func VerifyAuthenticate(key, message, authParam []byte) bool {
 func HashPIN(pin string) []byte {
 	sum := sha256.Sum256([]byte(pin))
 	return sum[:16]
+}
+
+// EncryptForProtocol encrypts plaintext using Protocol 1 (AES-256-CBC, zero IV)
+// or Protocol 2 (AES-256-CBC with random 16-byte IV prepended).
+func EncryptForProtocol(proto int, key, plaintext []byte) ([]byte, error) {
+	switch proto {
+	case ProtocolOne:
+		return Encrypt(key, plaintext)
+	case ProtocolTwo:
+		if len(key) != 64 {
+			return nil, errors.New("invalid protocol 2 key length")
+		}
+		if len(plaintext)%aes.BlockSize != 0 {
+			return nil, errors.New("plaintext must be a multiple of the AES block size")
+		}
+		block, err := aes.NewCipher(key[32:64])
+		if err != nil {
+			return nil, err
+		}
+		out := make([]byte, aes.BlockSize+len(plaintext))
+		if _, err := io.ReadFull(rand.Reader, out[:aes.BlockSize]); err != nil {
+			return nil, err
+		}
+		cipher.NewCBCEncrypter(block, out[:aes.BlockSize]).CryptBlocks(out[aes.BlockSize:], plaintext)
+		return out, nil
+	default:
+		return nil, errors.New("unsupported pinUvAuthProtocol")
+	}
+}
+
+// DecryptForProtocol decrypts ciphertext using Protocol 1 or Protocol 2.
+func DecryptForProtocol(proto int, key, ciphertext []byte) ([]byte, error) {
+	switch proto {
+	case ProtocolOne:
+		return Decrypt(key, ciphertext)
+	case ProtocolTwo:
+		if len(key) != 64 {
+			return nil, errors.New("invalid protocol 2 key length")
+		}
+		if len(ciphertext) < 2*aes.BlockSize || len(ciphertext)%aes.BlockSize != 0 {
+			return nil, errors.New("invalid ciphertext length")
+		}
+		block, err := aes.NewCipher(key[32:64])
+		if err != nil {
+			return nil, err
+		}
+		iv := ciphertext[:aes.BlockSize]
+		ct := ciphertext[aes.BlockSize:]
+		plaintext := make([]byte, len(ct))
+		cipher.NewCBCDecrypter(block, iv).CryptBlocks(plaintext, ct)
+		return plaintext, nil
+	default:
+		return nil, errors.New("unsupported pinUvAuthProtocol")
+	}
+}
+
+// AuthenticateForProtocol computes pinUvAuthParam for Protocol 1 (16-byte
+// truncated HMAC-SHA-256) or Protocol 2 (full 32-byte HMAC-SHA-256).
+func AuthenticateForProtocol(proto int, key, message []byte) []byte {
+	switch proto {
+	case ProtocolOne:
+		return Authenticate(key, message)
+	case ProtocolTwo:
+		hmacKey := key
+		if len(key) == 64 {
+			hmacKey = key[:32]
+		}
+		mac := hmac.New(sha256.New, hmacKey)
+		mac.Write(message)
+		return mac.Sum(nil)
+	default:
+		return nil
+	}
+}
+
+// VerifyAuthenticateForProtocol checks authParam against key and message for proto.
+func VerifyAuthenticateForProtocol(proto int, key, message, authParam []byte) bool {
+	expected := AuthenticateForProtocol(proto, key, message)
+	return len(expected) > 0 && hmac.Equal(expected, authParam)
 }

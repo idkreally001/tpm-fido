@@ -103,12 +103,12 @@ func (s *server) handleMakeCredential(parentCtx context.Context, token *fidohid.
 	// options.uv=true with no param as the "go get a token" case.
 	userVerified := false
 	if len(req.PinUvAuthParam) > 0 {
-		if req.PinUvAuthProtocol != 1 {
+		if !isSupportedPinProtocol(req.PinUvAuthProtocol) {
 			log.Printf("MakeCredential site=%s: unsupported pinUvAuthProtocol %d", req.RP.ID, req.PinUvAuthProtocol)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
 			return
 		}
-		if !s.verifyPinToken(req.ClientDataHash, req.PinUvAuthParam, ctap2.PermMakeCredential, req.RP.ID) {
+		if !s.verifyPinToken(req.PinUvAuthProtocol, req.ClientDataHash, req.PinUvAuthParam, ctap2.PermMakeCredential, req.RP.ID) {
 			log.Printf("MakeCredential site=%s: pinUvAuthParam did not verify", req.RP.ID)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinAuthInvalid)
 			return
@@ -280,12 +280,12 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 	// Verify UV before credential lookup so credProtect filtering can use userVerified.
 	userVerified := false
 	if len(req.PinUvAuthParam) > 0 {
-		if req.PinUvAuthProtocol != 1 {
+		if !isSupportedPinProtocol(req.PinUvAuthProtocol) {
 			log.Printf("GetAssertion site=%s: unsupported pinUvAuthProtocol %d", req.RPID, req.PinUvAuthProtocol)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
 			return
 		}
-		if !s.verifyPinToken(req.ClientDataHash, req.PinUvAuthParam, ctap2.PermGetAssertion, req.RPID) {
+		if !s.verifyPinToken(req.PinUvAuthProtocol, req.ClientDataHash, req.PinUvAuthParam, ctap2.PermGetAssertion, req.RPID) {
 			log.Printf("GetAssertion site=%s: pinUvAuthParam did not verify", req.RPID)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinAuthInvalid)
 			return
@@ -353,29 +353,35 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 	}
 
 	var hmacSharedSecret, hmacSalt1, hmacSalt2 []byte
+	var hmacProto int
 	if req.HmacSecret != nil {
-		if req.HmacSecret.PinUvAuthProtocol != 1 {
-			log.Printf("GetAssertion site=%s: hmac-secret unsupported pinUvAuthProtocol %d", req.RPID, req.HmacSecret.PinUvAuthProtocol)
+		hmacProto = req.HmacSecret.PinUvAuthProtocol
+		if !isSupportedPinProtocol(hmacProto) {
+			log.Printf("GetAssertion site=%s: hmac-secret unsupported pinUvAuthProtocol %d", req.RPID, hmacProto)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
 			return
 		}
-		if len(req.HmacSecret.SaltEnc) != 32 && len(req.HmacSecret.SaltEnc) != 64 {
+		validLen := len(req.HmacSecret.SaltEnc) == 32 || len(req.HmacSecret.SaltEnc) == 64
+		if hmacProto == pinprotocol.ProtocolTwo {
+			validLen = len(req.HmacSecret.SaltEnc) == 48 || len(req.HmacSecret.SaltEnc) == 80
+		}
+		if !validLen {
 			log.Printf("GetAssertion site=%s: hmac-secret invalid saltEnc length %d", req.RPID, len(req.HmacSecret.SaltEnc))
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidLength)
 			return
 		}
-		hmacSharedSecret, err = s.keyAgreement.SharedSecret(req.HmacSecret.PeerKeyX, req.HmacSecret.PeerKeyY)
+		hmacSharedSecret, err = s.keyAgreement.SharedSecretForProtocol(hmacProto, req.HmacSecret.PeerKeyX, req.HmacSecret.PeerKeyY)
 		if err != nil {
 			log.Printf("GetAssertion site=%s: hmac-secret SharedSecret err: %s", req.RPID, err)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
 			return
 		}
-		if !pinprotocol.VerifyAuthenticate(hmacSharedSecret, req.HmacSecret.SaltEnc, req.HmacSecret.SaltAuth) {
+		if !pinprotocol.VerifyAuthenticateForProtocol(hmacProto, hmacSharedSecret, req.HmacSecret.SaltEnc, req.HmacSecret.SaltAuth) {
 			log.Printf("GetAssertion site=%s: hmac-secret saltAuth did not verify", req.RPID)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinAuthInvalid)
 			return
 		}
-		salts, err := pinprotocol.Decrypt(hmacSharedSecret, req.HmacSecret.SaltEnc)
+		salts, err := pinprotocol.DecryptForProtocol(hmacProto, hmacSharedSecret, req.HmacSecret.SaltEnc)
 		if err != nil {
 			log.Printf("GetAssertion site=%s: hmac-secret decrypt saltEnc err: %s", req.RPID, err)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -433,6 +439,7 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 			userVerified:     userVerified,
 			userPresence:     req.UserPresence,
 			hmacSharedSecret: hmacSharedSecret,
+			hmacProtocol:     hmacProto,
 			hmacSalt1:        hmacSalt1,
 			hmacSalt2:        hmacSalt2,
 			creds:            creds,
@@ -465,7 +472,7 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
 			return
 		}
-		encOut, err := pinprotocol.Encrypt(hmacSharedSecret, secretOut)
+		encOut, err := pinprotocol.EncryptForProtocol(hmacProto, hmacSharedSecret, secretOut)
 		if err != nil {
 			log.Printf("encrypt hmac-secret output err: %s", err)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -527,6 +534,7 @@ func (s *server) handleGetNextAssertion(parentCtx context.Context, token *fidohi
 	userPresence := s.getAssertionCursor.userPresence
 	userVerified := s.getAssertionCursor.userVerified
 	hmacSharedSecret := s.getAssertionCursor.hmacSharedSecret
+	hmacProto := s.getAssertionCursor.hmacProtocol
 	hmacSalt1 := s.getAssertionCursor.hmacSalt1
 	hmacSalt2 := s.getAssertionCursor.hmacSalt2
 
@@ -552,7 +560,7 @@ func (s *server) handleGetNextAssertion(parentCtx context.Context, token *fidohi
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
 			return
 		}
-		encOut, err := pinprotocol.Encrypt(hmacSharedSecret, secretOut)
+		encOut, err := pinprotocol.EncryptForProtocol(hmacProto, hmacSharedSecret, secretOut)
 		if err != nil {
 			log.Printf("getNextAssertion encrypt hmac-secret output err: %s", err)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -608,12 +616,12 @@ func (s *server) handleCredentialManagement(parentCtx context.Context, token *fi
 	switch req.SubCommand {
 	case ctap2.CredMgmtSubGetCredsMetadata, ctap2.CredMgmtSubEnumerateRPsBegin,
 		ctap2.CredMgmtSubEnumerateCredsBegin, ctap2.CredMgmtSubDeleteCredential:
-		if req.PinUvAuthProtocol != 1 {
+		if !isSupportedPinProtocol(req.PinUvAuthProtocol) {
 			log.Printf("credentialManagement subcommand 0x%02x: unsupported pinUvAuthProtocol %d", req.SubCommand, req.PinUvAuthProtocol)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
 			return
 		}
-		if !s.verifyPinToken(req.AuthenticatedMessage, req.PinUvAuthParam, ctap2.PermCredentialManagement, "") {
+		if !s.verifyPinToken(req.PinUvAuthProtocol, req.AuthenticatedMessage, req.PinUvAuthParam, ctap2.PermCredentialManagement, "") {
 			log.Printf("credentialManagement subcommand 0x%02x: invalid or missing pinUvAuthParam", req.SubCommand)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinAuthInvalid)
 			return
@@ -784,7 +792,7 @@ func (s *server) handleClientPIN(parentCtx context.Context, token *fidohid.SoftT
 	switch req.SubCommand {
 	case ctap2.ClientPINSubSetPIN, ctap2.ClientPINSubChangePIN, ctap2.ClientPINSubGetPINToken,
 		ctap2.ClientPINSubGetUvToken, ctap2.ClientPINSubGetPinTokenWithPermissions:
-		if req.PinUvAuthProtocol != 1 {
+		if !isSupportedPinProtocol(req.PinUvAuthProtocol) {
 			log.Printf("clientPIN subcommand 0x%02x: unsupported pinUvAuthProtocol %d", req.SubCommand, req.PinUvAuthProtocol)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
 			return
@@ -802,6 +810,13 @@ func (s *server) handleClientPIN(parentCtx context.Context, token *fidohid.SoftT
 		token.WriteCborResponse(parentCtx, evt, resp, ctap2.StatusSuccess)
 
 	case ctap2.ClientPINSubGetKeyAgreement:
+		if req.PinUvAuthProtocol == pinprotocol.ProtocolTwo {
+			if err := s.keyAgreement.Regenerate(); err != nil {
+				log.Printf("Regenerate keyAgreement err: %s", err)
+				token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
+				return
+			}
+		}
 		x, y := s.keyAgreement.PublicKeyXY()
 		resp, err := ctap2.EncodeClientPINKeyAgreementResponse(x, y)
 		if err != nil {
@@ -873,7 +888,7 @@ func (s *server) handleChangePIN(parentCtx context.Context, token *fidohid.SoftT
 		return
 	}
 
-	sharedSecret, err := s.keyAgreement.SharedSecret(req.PeerKeyX, req.PeerKeyY)
+	sharedSecret, err := s.keyAgreement.SharedSecretForProtocol(req.PinUvAuthProtocol, req.PeerKeyX, req.PeerKeyY)
 	if err != nil {
 		log.Printf("SharedSecret err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -887,12 +902,12 @@ func (s *server) handleChangePIN(parentCtx context.Context, token *fidohid.SoftT
 
 	// pinUvAuthParam for changePIN is computed over newPinEnc||pinHashEnc.
 	msg := append(append([]byte{}, req.NewPinEnc...), req.PinHashEnc...)
-	if !pinprotocol.VerifyAuthenticate(sharedSecret, msg, req.PinUvAuthParam) {
+	if !pinprotocol.VerifyAuthenticateForProtocol(req.PinUvAuthProtocol, sharedSecret, msg, req.PinUvAuthParam) {
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinAuthInvalid)
 		return
 	}
 
-	pinHash, err := pinprotocol.Decrypt(sharedSecret, req.PinHashEnc)
+	pinHash, err := pinprotocol.DecryptForProtocol(req.PinUvAuthProtocol, sharedSecret, req.PinHashEnc)
 	if err != nil {
 		log.Printf("decrypt pinHashEnc err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -926,7 +941,7 @@ func (s *server) handleChangePIN(parentCtx context.Context, token *fidohid.SoftT
 		return
 	}
 
-	newPinPadded, err := pinprotocol.Decrypt(sharedSecret, req.NewPinEnc)
+	newPinPadded, err := pinprotocol.DecryptForProtocol(req.PinUvAuthProtocol, sharedSecret, req.NewPinEnc)
 	if err != nil {
 		log.Printf("decrypt newPinEnc err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -976,7 +991,7 @@ func (s *server) handleGetPINToken(parentCtx context.Context, token *fidohid.Sof
 		permissions = ctap2.PermSupportedMask
 	}
 
-	sharedSecret, err := s.keyAgreement.SharedSecret(req.PeerKeyX, req.PeerKeyY)
+	sharedSecret, err := s.keyAgreement.SharedSecretForProtocol(req.PinUvAuthProtocol, req.PeerKeyX, req.PeerKeyY)
 	if err != nil {
 		log.Printf("SharedSecret err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -988,7 +1003,7 @@ func (s *server) handleGetPINToken(parentCtx context.Context, token *fidohid.Sof
 		return
 	}
 
-	pinHash, err := pinprotocol.Decrypt(sharedSecret, req.PinHashEnc)
+	pinHash, err := pinprotocol.DecryptForProtocol(req.PinUvAuthProtocol, sharedSecret, req.PinHashEnc)
 	if err != nil {
 		log.Printf("decrypt pinHashEnc err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -1028,9 +1043,9 @@ func (s *server) handleGetPINToken(parentCtx context.Context, token *fidohid.Sof
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
 		return
 	}
-	s.setPinToken(pinToken, permissions, rpID)
+	s.setPinToken(pinToken, req.PinUvAuthProtocol, permissions, rpID)
 
-	encryptedToken, err := pinprotocol.Encrypt(sharedSecret, pinToken)
+	encryptedToken, err := pinprotocol.EncryptForProtocol(req.PinUvAuthProtocol, sharedSecret, pinToken)
 	if err != nil {
 		log.Printf("encrypt pinToken err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -1075,7 +1090,7 @@ func (s *server) handleGetUvToken(parentCtx context.Context, token *fidohid.Soft
 		return
 	}
 
-	sharedSecret, err := s.keyAgreement.SharedSecret(req.PeerKeyX, req.PeerKeyY)
+	sharedSecret, err := s.keyAgreement.SharedSecretForProtocol(req.PinUvAuthProtocol, req.PeerKeyX, req.PeerKeyY)
 	if err != nil {
 		log.Printf("SharedSecret err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -1114,9 +1129,9 @@ func (s *server) handleGetUvToken(parentCtx context.Context, token *fidohid.Soft
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
 		return
 	}
-	s.setPinToken(uvToken, req.Permissions, req.RpID)
+	s.setPinToken(uvToken, req.PinUvAuthProtocol, req.Permissions, req.RpID)
 
-	encryptedToken, err := pinprotocol.Encrypt(sharedSecret, uvToken)
+	encryptedToken, err := pinprotocol.EncryptForProtocol(req.PinUvAuthProtocol, sharedSecret, uvToken)
 	if err != nil {
 		log.Printf("encrypt uvToken err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -1139,7 +1154,7 @@ func (s *server) handleGetUvToken(parentCtx context.Context, token *fidohid.Soft
 // changePIN which includes pinHashEnc too) and stripping the zero padding
 // PIN plaintexts are padded to a 64-byte boundary with.
 func (s *server) decryptNewPIN(token *fidohid.SoftToken, parentCtx context.Context, evt fidohid.AuthEvent, req *ctap2.ClientPINRequest) ([]byte, string, bool) {
-	sharedSecret, err := s.keyAgreement.SharedSecret(req.PeerKeyX, req.PeerKeyY)
+	sharedSecret, err := s.keyAgreement.SharedSecretForProtocol(req.PinUvAuthProtocol, req.PeerKeyX, req.PeerKeyY)
 	if err != nil {
 		log.Printf("SharedSecret err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -1151,12 +1166,12 @@ func (s *server) decryptNewPIN(token *fidohid.SoftToken, parentCtx context.Conte
 		return nil, "", false
 	}
 
-	if !pinprotocol.VerifyAuthenticate(sharedSecret, req.NewPinEnc, req.PinUvAuthParam) {
+	if !pinprotocol.VerifyAuthenticateForProtocol(req.PinUvAuthProtocol, sharedSecret, req.NewPinEnc, req.PinUvAuthParam) {
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinAuthInvalid)
 		return nil, "", false
 	}
 
-	newPinPadded, err := pinprotocol.Decrypt(sharedSecret, req.NewPinEnc)
+	newPinPadded, err := pinprotocol.DecryptForProtocol(req.PinUvAuthProtocol, sharedSecret, req.NewPinEnc)
 	if err != nil {
 		log.Printf("decrypt newPinEnc err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -1176,13 +1191,17 @@ func trimPINPadding(padded []byte) string {
 	return string(padded[:i])
 }
 
+func isSupportedPinProtocol(proto int) bool {
+	return proto == pinprotocol.ProtocolOne || proto == pinprotocol.ProtocolTwo
+}
+
 // verifyPinToken checks pinUvAuthParam against the current pinUvAuthToken
-// for a privileged (token-gated) request, enforcing token expiry, permission
-// bitmask, and optional RP ID binding, using constant-time comparison on the
-// derived HMAC to avoid a timing oracle.
-func (s *server) verifyPinToken(message, pinUvAuthParam []byte, requiredPerm int, rpID string) bool {
+// for a privileged (token-gated) request, enforcing protocol, token expiry,
+// permission bitmask, and optional RP ID binding, using constant-time comparison
+// on the derived HMAC to avoid a timing oracle.
+func (s *server) verifyPinToken(proto int, message, pinUvAuthParam []byte, requiredPerm int, rpID string) bool {
 	tok := s.getPinToken()
-	if len(tok.value) == 0 || len(pinUvAuthParam) == 0 {
+	if len(tok.value) == 0 || len(pinUvAuthParam) == 0 || tok.protocol != proto {
 		return false
 	}
 	if time.Now().After(tok.expiresAt) {
@@ -1197,8 +1216,8 @@ func (s *server) verifyPinToken(message, pinUvAuthParam []byte, requiredPerm int
 	if tok.rpID != "" && (requiredPerm == ctap2.PermMakeCredential || requiredPerm == ctap2.PermGetAssertion) && rpID == "" {
 		return false
 	}
-	expected := pinprotocol.Authenticate(tok.value, message)
-	return subtle.ConstantTimeCompare(expected, pinUvAuthParam) == 1
+	expected := pinprotocol.AuthenticateForProtocol(proto, tok.value, message)
+	return len(expected) > 0 && subtle.ConstantTimeCompare(expected, pinUvAuthParam) == 1
 }
 
 func isAllowedByCredProtect(credProtect int, hasAllowList, userVerified bool) bool {

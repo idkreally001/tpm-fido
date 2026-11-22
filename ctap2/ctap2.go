@@ -143,7 +143,7 @@ func EncodeGetInfoResponse(clientPinSet, internalUV bool) ([]byte, error) {
 		Extensions:         []string{"credProtect", "hmac-secret"},
 		AAGUID:             AAGUID[:],
 		Options:            options,
-		PinUvAuthProtocols: []int{1},
+		PinUvAuthProtocols: []int{2, 1},
 	}
 	return ctap2EncMode.Marshal(resp)
 }
