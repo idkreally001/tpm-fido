@@ -473,3 +473,92 @@ func TestEncodeEnumerateCredentialResponseDisplayName(t *testing.T) {
 		t.Errorf("expected displayName to be omitted when empty")
 	}
 }
+
+func TestEncodeGetInfoAdvertisesHmacSecret(t *testing.T) {
+	body, err := EncodeGetInfoResponse(true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		Extensions []string `cbor:"2,keyasint"`
+	}
+	if err := cbor.Unmarshal(body, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Extensions) != 1 || decoded.Extensions[0] != "hmac-secret" {
+		t.Fatalf("got Extensions=%v, want [hmac-secret]", decoded.Extensions)
+	}
+}
+
+func TestBuildAuthDataWithExtensions(t *testing.T) {
+	authData, err := BuildAuthDataWithExtensions("example.com", true, true, 7, nil, nil, nil, map[string]interface{}{
+		"hmac-secret": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authData[32]&flagED == 0 {
+		t.Fatalf("expected flagED (0x80) to be set, got flags=0x%02x", authData[32])
+	}
+	var ext map[string]bool
+	if err := cbor.Unmarshal(authData[37:], &ext); err != nil {
+		t.Fatalf("unmarshal authData extensions: %v", err)
+	}
+	if !ext["hmac-secret"] {
+		t.Fatalf("expected hmac-secret=true in authData extensions, got %v", ext)
+	}
+}
+
+func TestDecodeMakeCredentialHmacSecret(t *testing.T) {
+	req := makeCredentialCbor{
+		ClientDataHash: bytes.Repeat([]byte{1}, 32),
+		RP:             rpEntity{ID: "example.com"},
+		User:           userEntity{ID: []byte("user1")},
+		Extensions:     map[string]interface{}{"hmac-secret": true},
+	}
+	body, err := cbor.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeMakeCredentialRequest(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.HmacSecret {
+		t.Fatal("expected HmacSecret=true")
+	}
+}
+
+func TestDecodeGetAssertionHmacSecret(t *testing.T) {
+	hsMap := map[int]interface{}{
+		1: coseKeyPub{Kty: 2, Alg: -25, Crv: 1, X: bytes.Repeat([]byte{0x11}, 32), Y: bytes.Repeat([]byte{0x22}, 32)},
+		2: bytes.Repeat([]byte{0x33}, 32),
+		3: bytes.Repeat([]byte{0x44}, 16),
+	}
+	rawHS, err := cbor.Marshal(hsMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := getAssertionCbor{
+		RPID:           "example.com",
+		ClientDataHash: bytes.Repeat([]byte{2}, 32),
+		Extensions:     map[string]cbor.RawMessage{"hmac-secret": rawHS},
+	}
+	body, err := cbor.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeGetAssertionRequest(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.HmacSecret == nil {
+		t.Fatal("expected HmacSecret to be decoded")
+	}
+	if decoded.HmacSecret.PinUvAuthProtocol != 1 {
+		t.Errorf("expected default PinUvAuthProtocol=1, got %d", decoded.HmacSecret.PinUvAuthProtocol)
+	}
+	if len(decoded.HmacSecret.SaltEnc) != 32 || len(decoded.HmacSecret.SaltAuth) != 16 {
+		t.Errorf("unexpected salt lengths: enc=%d auth=%d", len(decoded.HmacSecret.SaltEnc), len(decoded.HmacSecret.SaltAuth))
+	}
+}

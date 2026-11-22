@@ -147,18 +147,22 @@ type credMgmtCursor struct {
 }
 
 type getAssertionCursor struct {
-	rpID           string
-	clientDataHash []byte
-	userVerified   bool
-	userPresence   bool
-	creds          []residentstore.Credential
-	credIdx        int
-	deadline       time.Time
+	rpID             string
+	clientDataHash   []byte
+	userVerified     bool
+	userPresence     bool
+	hmacSharedSecret []byte
+	hmacSalt1        []byte
+	hmacSalt2        []byte
+	creds            []residentstore.Credential
+	credIdx          int
+	deadline         time.Time
 }
 
 type Signer interface {
 	RegisterKey(applicationParam []byte) ([]byte, *big.Int, *big.Int, error)
 	SignASN1(keyHandle, applicationParam, digest []byte) ([]byte, error)
+	HMACSecret(keyHandle, applicationParam []byte, userVerified bool, salt1, salt2 []byte) ([]byte, error)
 	Counter() uint32
 }
 

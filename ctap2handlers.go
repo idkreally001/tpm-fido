@@ -200,7 +200,11 @@ func (s *server) handleMakeCredential(parentCtx context.Context, token *fidohid.
 	// userVerified reflects an actual pinUvAuthParam check above, not just
 	// the pinentry presence tap -- UV must never be reported true unless a
 	// PIN was genuinely verified for this request.
-	authData, err := ctap2.BuildAuthData(req.RP.ID, true, userVerified, s.signer.Counter(), credID, pubKeyX, pubKeyY)
+	var extOut map[string]interface{}
+	if req.HmacSecret {
+		extOut = map[string]interface{}{"hmac-secret": true}
+	}
+	authData, err := ctap2.BuildAuthDataWithExtensions(req.RP.ID, true, userVerified, s.signer.Counter(), credID, pubKeyX, pubKeyY, extOut)
 	if err != nil {
 		log.Printf("BuildAuthData err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -335,6 +339,41 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 		return
 	}
 
+	var hmacSharedSecret, hmacSalt1, hmacSalt2 []byte
+	if req.HmacSecret != nil {
+		if req.HmacSecret.PinUvAuthProtocol != 1 {
+			log.Printf("GetAssertion site=%s: hmac-secret unsupported pinUvAuthProtocol %d", req.RPID, req.HmacSecret.PinUvAuthProtocol)
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
+			return
+		}
+		if len(req.HmacSecret.SaltEnc) != 32 && len(req.HmacSecret.SaltEnc) != 64 {
+			log.Printf("GetAssertion site=%s: hmac-secret invalid saltEnc length %d", req.RPID, len(req.HmacSecret.SaltEnc))
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidLength)
+			return
+		}
+		hmacSharedSecret, err = s.keyAgreement.SharedSecret(req.HmacSecret.PeerKeyX, req.HmacSecret.PeerKeyY)
+		if err != nil {
+			log.Printf("GetAssertion site=%s: hmac-secret SharedSecret err: %s", req.RPID, err)
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
+			return
+		}
+		if !pinprotocol.VerifyAuthenticate(hmacSharedSecret, req.HmacSecret.SaltEnc, req.HmacSecret.SaltAuth) {
+			log.Printf("GetAssertion site=%s: hmac-secret saltAuth did not verify", req.RPID)
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinAuthInvalid)
+			return
+		}
+		salts, err := pinprotocol.Decrypt(hmacSharedSecret, req.HmacSecret.SaltEnc)
+		if err != nil {
+			log.Printf("GetAssertion site=%s: hmac-secret decrypt saltEnc err: %s", req.RPID, err)
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
+			return
+		}
+		hmacSalt1 = salts[:32]
+		if len(salts) == 64 {
+			hmacSalt2 = salts[32:64]
+		}
+	}
+
 	if req.UserPresence {
 		var challengeParam, applicationParam [32]byte
 		copy(challengeParam[:], req.ClientDataHash)
@@ -376,13 +415,16 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 	if numCredentials > 1 {
 		s.getAssertionCursorMu.Lock()
 		s.getAssertionCursor = getAssertionCursor{
-			rpID:           req.RPID,
-			clientDataHash: append([]byte(nil), req.ClientDataHash...),
-			userVerified:   userVerified,
-			userPresence:   req.UserPresence,
-			creds:          creds,
-			credIdx:        1,
-			deadline:       time.Now().Add(getAssertionCursorTTL),
+			rpID:             req.RPID,
+			clientDataHash:   append([]byte(nil), req.ClientDataHash...),
+			userVerified:     userVerified,
+			userPresence:     req.UserPresence,
+			hmacSharedSecret: hmacSharedSecret,
+			hmacSalt1:        hmacSalt1,
+			hmacSalt2:        hmacSalt2,
+			creds:            creds,
+			credIdx:          1,
+			deadline:         time.Now().Add(getAssertionCursorTTL),
 		}
 		s.getAssertionCursorMu.Unlock()
 	}
@@ -402,7 +444,24 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 		signCount = s.signer.Counter()
 	}
 
-	authData, err := ctap2.BuildAuthData(req.RPID, req.UserPresence, userVerified, signCount, nil, nil, nil)
+	var extOut map[string]interface{}
+	if len(hmacSalt1) == 32 {
+		secretOut, err := s.signer.HMACSecret(credID, rpIDHash[:], userVerified, hmacSalt1, hmacSalt2)
+		if err != nil {
+			log.Printf("HMACSecret err: %s", err)
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
+			return
+		}
+		encOut, err := pinprotocol.Encrypt(hmacSharedSecret, secretOut)
+		if err != nil {
+			log.Printf("encrypt hmac-secret output err: %s", err)
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
+			return
+		}
+		extOut = map[string]interface{}{"hmac-secret": encOut}
+	}
+
+	authData, err := ctap2.BuildAuthDataWithExtensions(req.RPID, req.UserPresence, userVerified, signCount, nil, nil, nil, extOut)
 	if err != nil {
 		log.Printf("BuildAuthData err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -454,6 +513,9 @@ func (s *server) handleGetNextAssertion(parentCtx context.Context, token *fidohi
 	clientDataHash := s.getAssertionCursor.clientDataHash
 	userPresence := s.getAssertionCursor.userPresence
 	userVerified := s.getAssertionCursor.userVerified
+	hmacSharedSecret := s.getAssertionCursor.hmacSharedSecret
+	hmacSalt1 := s.getAssertionCursor.hmacSalt1
+	hmacSalt2 := s.getAssertionCursor.hmacSalt2
 
 	if curIdx >= total {
 		s.getAssertionCursor = getAssertionCursor{}
@@ -469,7 +531,24 @@ func (s *server) handleGetNextAssertion(parentCtx context.Context, token *fidohi
 		signCount = s.signer.Counter()
 	}
 
-	authData, err := ctap2.BuildAuthData(rpID, userPresence, userVerified, signCount, nil, nil, nil)
+	var extOut map[string]interface{}
+	if len(hmacSalt1) == 32 {
+		secretOut, err := s.signer.HMACSecret(cred.CredentialID, rpIDHash[:], userVerified, hmacSalt1, hmacSalt2)
+		if err != nil {
+			log.Printf("getNextAssertion HMACSecret err: %s", err)
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
+			return
+		}
+		encOut, err := pinprotocol.Encrypt(hmacSharedSecret, secretOut)
+		if err != nil {
+			log.Printf("getNextAssertion encrypt hmac-secret output err: %s", err)
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
+			return
+		}
+		extOut = map[string]interface{}{"hmac-secret": encOut}
+	}
+
+	authData, err := ctap2.BuildAuthDataWithExtensions(rpID, userPresence, userVerified, signCount, nil, nil, nil, extOut)
 	if err != nil {
 		log.Printf("getNextAssertion BuildAuthData err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)

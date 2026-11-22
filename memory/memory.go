@@ -3,6 +3,7 @@ package memory
 import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
@@ -95,6 +96,41 @@ func (m *Mem) SignASN1(keyHandle, applicationParam, digest []byte) ([]byte, erro
 	ecdsaKey.PublicKey.X, ecdsaKey.PublicKey.Y = ecdsaKey.PublicKey.Curve.ScalarBaseMult(ecdsaKey.D.Bytes())
 
 	return ecdsa.SignASN1(rand.Reader, &ecdsaKey, digest)
+}
+
+func (m *Mem) HMACSecret(keyHandle, applicationParam []byte, userVerified bool, salt1, salt2 []byte) ([]byte, error) {
+	if len(salt1) != 32 || (len(salt2) != 0 && len(salt2) != 32) {
+		return nil, fmt.Errorf("invalid hmac-secret salt length")
+	}
+
+	credMAC := hmac.New(sha256.New, m.masterPrivateKey)
+	credMAC.Write([]byte("tpm-fido-hmac-secret-v1"))
+	if userVerified {
+		credMAC.Write([]byte{1})
+	} else {
+		credMAC.Write([]byte{0})
+	}
+	credMAC.Write(applicationParam)
+	credMAC.Write(keyHandle)
+	credRandom := credMAC.Sum(nil)
+	defer func() {
+		for i := range credRandom {
+			credRandom[i] = 0
+		}
+	}()
+
+	out := make([]byte, 0, 64)
+	mac1 := hmac.New(sha256.New, credRandom)
+	mac1.Write(salt1)
+	out = append(out, mac1.Sum(nil)...)
+
+	if len(salt2) == 32 {
+		mac2 := hmac.New(sha256.New, credRandom)
+		mac2.Write(salt2)
+		out = append(out, mac2.Sum(nil)...)
+	}
+
+	return out, nil
 }
 
 func mustRand(size int) []byte {

@@ -52,6 +52,7 @@ const (
 	StatusInvalidCommand         byte = 0x01
 	StatusInvalidParameter       byte = 0x02
 	StatusInvalidCredential      byte = 0x22
+	StatusInvalidLength          byte = 0x25
 	StatusMissingParameter       byte = 0x14
 	StatusCredentialExcluded     byte = 0x19
 	StatusOperationDenied        byte = 0x27
@@ -87,6 +88,7 @@ var AAGUID = [16]byte{
 
 type getInfoResponse struct {
 	Versions           []string        `cbor:"1,keyasint"`
+	Extensions         []string        `cbor:"2,keyasint,omitempty"`
 	AAGUID             []byte          `cbor:"3,keyasint"`
 	Options            map[string]bool `cbor:"4,keyasint"`
 	PinUvAuthProtocols []int           `cbor:"6,keyasint"`
@@ -131,6 +133,7 @@ func EncodeGetInfoResponse(clientPinSet, internalUV bool) ([]byte, error) {
 
 	resp := getInfoResponse{
 		Versions:           versions,
+		Extensions:         []string{"hmac-secret"},
 		AAGUID:             AAGUID[:],
 		Options:            options,
 		PinUvAuthProtocols: []int{1},
@@ -162,6 +165,7 @@ type MakeCredentialRequest struct {
 	User              userEntity
 	PubKeyCredParams  []pubKeyCredParam
 	ExcludeList       [][]byte
+	HmacSecret        bool
 	ResidentKey       bool
 	UserVerification  bool
 	PinUvAuthParam    []byte
@@ -205,6 +209,12 @@ func DecodeMakeCredentialRequest(body []byte) (*MakeCredentialRequest, error) {
 		out.ExcludeList = append(out.ExcludeList, c.ID)
 	}
 
+	if req.Extensions != nil {
+		if v, ok := req.Extensions["hmac-secret"].(bool); ok && v {
+			out.HmacSecret = true
+		}
+	}
+
 	if req.Options != nil {
 		out.ResidentKey = req.Options["rk"]
 		out.UserVerification = req.Options["uv"]
@@ -218,13 +228,21 @@ const (
 	flagUP byte = 1 << 0
 	flagUV byte = 1 << 2
 	flagAT byte = 1 << 6
+	flagED byte = 1 << 7
 )
 
-// BuildAuthData constructs the CTAP2 authenticatorData structure. When
-// credID/pubKeyX/pubKeyY are non-nil the attestedCredentialData block
-// (AAGUID + credId + COSE public key) is included, as required for
-// MakeCredential responses; omit them for GetAssertion.
+// BuildAuthData constructs the CTAP2 authenticatorData structure without extensions.
 func BuildAuthData(rpID string, userPresent, userVerified bool, signCount uint32, credID []byte, pubKeyX, pubKeyY []byte) ([]byte, error) {
+	return BuildAuthDataWithExtensions(rpID, userPresent, userVerified, signCount, credID, pubKeyX, pubKeyY, nil)
+}
+
+// BuildAuthDataWithExtensions constructs the CTAP2 authenticatorData structure.
+// When credID/pubKeyX/pubKeyY are non-nil the attestedCredentialData block
+// (AAGUID + credId + COSE public key) is included, as required for
+// MakeCredential responses; omit them for GetAssertion. When extensions is
+// non-empty, flagED (0x80) is set and the canonical CBOR-encoded extensions map
+// is appended.
+func BuildAuthDataWithExtensions(rpID string, userPresent, userVerified bool, signCount uint32, credID []byte, pubKeyX, pubKeyY []byte, extensions map[string]interface{}) ([]byte, error) {
 	rpIDHash := sha256.Sum256([]byte(rpID))
 
 	var flags byte
@@ -259,6 +277,16 @@ func BuildAuthData(rpID string, userPresent, userVerified bool, signCount uint32
 			return nil, err
 		}
 		buf = append(buf, coseKey...)
+	}
+
+	if len(extensions) > 0 {
+		flags |= flagED
+		buf[32] = flags
+		extBytes, err := ctap2EncMode.Marshal(extensions)
+		if err != nil {
+			return nil, err
+		}
+		buf = append(buf, extBytes...)
 	}
 
 	return buf, nil
@@ -315,12 +343,13 @@ func EncodeMakeCredentialResponse(authData []byte, sig []byte, attestationCertDE
 }
 
 type getAssertionCbor struct {
-	RPID              string           `cbor:"1,keyasint"`
-	ClientDataHash    []byte           `cbor:"2,keyasint"`
-	AllowList         []credDescriptor `cbor:"3,keyasint,omitempty"`
-	Options           map[string]bool  `cbor:"5,keyasint,omitempty"`
-	PinUvAuthParam    []byte           `cbor:"6,keyasint,omitempty"`
-	PinUvAuthProtocol int              `cbor:"7,keyasint,omitempty"`
+	RPID              string                     `cbor:"1,keyasint"`
+	ClientDataHash    []byte                     `cbor:"2,keyasint"`
+	AllowList         []credDescriptor           `cbor:"3,keyasint,omitempty"`
+	Extensions        map[string]cbor.RawMessage `cbor:"4,keyasint,omitempty"`
+	Options           map[string]bool            `cbor:"5,keyasint,omitempty"`
+	PinUvAuthParam    []byte                     `cbor:"6,keyasint,omitempty"`
+	PinUvAuthProtocol int                        `cbor:"7,keyasint,omitempty"`
 }
 
 type credDescriptor struct {
@@ -328,10 +357,21 @@ type credDescriptor struct {
 	ID   []byte `cbor:"id"`
 }
 
+// HmacSecretInput holds the decoded CTAP2 hmac-secret extension parameters
+// from an authenticatorGetAssertion request.
+type HmacSecretInput struct {
+	PeerKeyX          []byte
+	PeerKeyY          []byte
+	SaltEnc           []byte
+	SaltAuth          []byte
+	PinUvAuthProtocol int
+}
+
 type GetAssertionRequest struct {
 	RPID              string
 	ClientDataHash    []byte
 	AllowList         [][]byte
+	HmacSecret        *HmacSecretInput
 	UserPresence      bool
 	UserVerification  bool
 	PinUvAuthParam    []byte
@@ -362,6 +402,28 @@ func DecodeGetAssertionRequest(body []byte) (*GetAssertionRequest, error) {
 	}
 	for _, c := range req.AllowList {
 		out.AllowList = append(out.AllowList, c.ID)
+	}
+	if raw, ok := req.Extensions["hmac-secret"]; ok && len(raw) > 0 {
+		var hs struct {
+			KeyAgreement      coseKeyPub `cbor:"1,keyasint"`
+			SaltEnc           []byte     `cbor:"2,keyasint"`
+			SaltAuth          []byte     `cbor:"3,keyasint"`
+			PinUvAuthProtocol int        `cbor:"4,keyasint,omitempty"`
+		}
+		if err := cbor.Unmarshal(raw, &hs); err != nil {
+			return nil, fmt.Errorf("decode hmac-secret extension: %w", err)
+		}
+		proto := hs.PinUvAuthProtocol
+		if proto == 0 {
+			proto = 1
+		}
+		out.HmacSecret = &HmacSecretInput{
+			PeerKeyX:          hs.KeyAgreement.X,
+			PeerKeyY:          hs.KeyAgreement.Y,
+			SaltEnc:           hs.SaltEnc,
+			SaltAuth:          hs.SaltAuth,
+			PinUvAuthProtocol: proto,
+		}
 	}
 	if req.Options != nil {
 		if up, ok := req.Options["up"]; ok {

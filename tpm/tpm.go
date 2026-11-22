@@ -2,6 +2,7 @@ package tpm
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/go-tpm/tpm2"
+	"github.com/google/go-tpm/tpmutil"
 	"github.com/psanford/tpm-fido/internal/lencode"
 	"golang.org/x/crypto/cryptobyte"
 	"golang.org/x/crypto/cryptobyte/asn1"
@@ -244,6 +246,109 @@ func (t *TPM) SignASN1(keyHandle, applicationParam, digest []byte) ([]byte, erro
 	})
 
 	return b.Bytes()
+}
+
+const cmdHMAC = tpmutil.Command(0x00000155)
+
+func hmacPrimaryKeyTmpl() tpm2.Public {
+	unique := sha256.Sum256([]byte("tpm-fido-hmac-secret-v1"))
+	return tpm2.Public{
+		Type:    tpm2.AlgKeyedHash,
+		NameAlg: tpm2.AlgSHA256,
+		Attributes: tpm2.FlagFixedTPM | tpm2.FlagFixedParent |
+			tpm2.FlagSensitiveDataOrigin | tpm2.FlagUserWithAuth |
+			tpm2.FlagSign,
+		KeyedHashParameters: &tpm2.KeyedHashParams{
+			Alg:    tpm2.AlgHMAC,
+			Hash:   tpm2.AlgSHA256,
+			Unique: unique[:],
+		},
+	}
+}
+
+func tpmHMAC(rw io.ReadWriter, handle tpmutil.Handle, data []byte) ([]byte, error) {
+	resp, rc, err := tpmutil.RunCommand(
+		rw,
+		tpm2.TagSessions,
+		cmdHMAC,
+		handle,
+		uint32(9),
+		tpm2.HandlePasswordSession,
+		tpmutil.U16Bytes(nil),
+		byte(tpm2.AttrContinueSession),
+		tpmutil.U16Bytes(nil),
+		tpmutil.U16Bytes(data),
+		tpm2.AlgSHA256,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if rc != tpmutil.RCSuccess {
+		return nil, fmt.Errorf("TPM2_HMAC failed with response code 0x%08x", uint32(rc))
+	}
+	var paramSize uint32
+	var outHMAC tpmutil.U16Bytes
+	if _, err := tpmutil.Unpack(resp, &paramSize, &outHMAC); err != nil {
+		return nil, fmt.Errorf("unpack TPM2_HMAC response: %w", err)
+	}
+	return []byte(outHMAC), nil
+}
+
+// HMACSecret derives per-credential hmac-secret output(s) using a
+// non-exportable TPM keyed-hash primary key in the owner hierarchy.
+func (t *TPM) HMACSecret(keyHandle, applicationParam []byte, userVerified bool, salt1, salt2 []byte) ([]byte, error) {
+	if len(salt1) != 32 || (len(salt2) != 0 && len(salt2) != 32) {
+		return nil, fmt.Errorf("invalid hmac-secret salt length")
+	}
+
+	h := sha256.New()
+	h.Write([]byte("tpm-fido-hmac-secret-v1"))
+	if userVerified {
+		h.Write([]byte{1})
+	} else {
+		h.Write([]byte{0})
+	}
+	h.Write(applicationParam)
+	h.Write(keyHandle)
+	domainDigest := h.Sum(nil)
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	rw, err := t.open()
+	if err != nil {
+		return nil, fmt.Errorf("open tpm err: %w", err)
+	}
+	defer rw.Close()
+
+	primaryHandle, _, err := tpm2.CreatePrimary(rw, tpm2.HandleOwner, tpm2.PCRSelection{}, "", "", hmacPrimaryKeyTmpl())
+	if err != nil {
+		return nil, fmt.Errorf("CreatePrimary hmac key err: %w", err)
+	}
+	defer tpm2.FlushContext(rw, primaryHandle)
+
+	credRandom, err := tpmHMAC(rw, primaryHandle, domainDigest)
+	if err != nil {
+		return nil, fmt.Errorf("TPM2_HMAC err: %w", err)
+	}
+	defer func() {
+		for i := range credRandom {
+			credRandom[i] = 0
+		}
+	}()
+
+	out := make([]byte, 0, 64)
+	mac1 := hmac.New(sha256.New, credRandom)
+	mac1.Write(salt1)
+	out = append(out, mac1.Sum(nil)...)
+
+	if len(salt2) == 32 {
+		mac2 := hmac.New(sha256.New, credRandom)
+		mac2.Write(salt2)
+		out = append(out, mac2.Sum(nil)...)
+	}
+
+	return out, nil
 }
 
 func mustRand(size int) []byte {
