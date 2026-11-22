@@ -133,6 +133,22 @@ func (m *Mem) HMACSecret(keyHandle, applicationParam []byte, userVerified bool, 
 	return out, nil
 }
 
+func (m *Mem) Reset() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.masterPrivateKey = mustRand(chacha20poly1305.KeySize)
+	m.signCounter = 0
+	return nil
+}
+
+func (m *Mem) StorageKey() ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mac := hmac.New(sha256.New, m.masterPrivateKey)
+	mac.Write([]byte("tpm-fido-storage-key-v1"))
+	return mac.Sum(nil), nil
+}
+
 func mustRand(size int) []byte {
 	b := make([]byte, size)
 	if _, err := rand.Read(b); err != nil {

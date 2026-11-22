@@ -78,3 +78,25 @@ func TestMemHMACSecret(t *testing.T) {
 		t.Fatal("expected error for invalid salt2 length")
 	}
 }
+
+func TestMemResetAndStorageKey(t *testing.T) {
+	m, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk1, err := m.StorageKey()
+	if err != nil || len(sk1) != 32 {
+		t.Fatalf("unexpected StorageKey: len=%d err=%v", len(sk1), err)
+	}
+	app := bytes.Repeat([]byte{0x01}, 32)
+	kh, _, _, err := m.RegisterKey(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SignASN1(kh, app, bytes.Repeat([]byte{0x02}, 32)); err == nil {
+		t.Fatal("expected old keyHandle to fail after Reset")
+	}
+}

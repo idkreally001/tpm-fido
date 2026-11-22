@@ -5,9 +5,12 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"fmt"
 	"io"
 	"math/big"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,8 +29,11 @@ var (
 )
 
 type TPM struct {
-	devicePath string
-	mu         sync.Mutex
+	devicePath   string
+	epochPath    string
+	epoch        []byte
+	handleTagKey []byte
+	mu           sync.Mutex
 
 	// lastCounter tracks the highest value Counter() has ever returned,
 	// so two signatures issued within the same wall-clock second (e.g.
@@ -42,22 +48,78 @@ func (t *TPM) open() (io.ReadWriteCloser, error) {
 	return tpm2.OpenTPM(t.devicePath)
 }
 
-func New(devicePath string) (*TPM, error) {
-	t := &TPM{
-		devicePath: devicePath,
+func defaultEpochPath() (string, error) {
+	dir := os.Getenv("XDG_CONFIG_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home dir: %w", err)
+		}
+		dir = filepath.Join(home, ".config")
 	}
+	return filepath.Join(dir, "tpm-fido", "epoch"), nil
+}
 
-	tpm, err := t.open()
+func New(devicePath string) (*TPM, error) {
+	ep, err := defaultEpochPath()
 	if err != nil {
 		return nil, err
 	}
-	tpm.Close()
+	return NewWithEpochPath(devicePath, ep)
+}
+
+func NewWithEpochPath(devicePath, epochPath string) (*TPM, error) {
+	t := &TPM{
+		devicePath: devicePath,
+		epochPath:  epochPath,
+	}
+
+	if epochPath != "" {
+		if data, err := os.ReadFile(epochPath); err == nil && len(data) > 0 {
+			t.epoch = data
+		} else if err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("read epoch: %w", err)
+		}
+	}
+
+	rw, err := t.open()
+	if err != nil {
+		return nil, err
+	}
+	defer rw.Close()
+
+	if err := t.initTagKeyLocked(rw); err != nil {
+		return nil, err
+	}
 
 	return t, nil
 }
 
-func primaryKeyTmpl(seed, applicationParam []byte) tpm2.Public {
-	info := append([]byte("tpm-fido-application-key"), applicationParam...)
+func (t *TPM) initTagKeyLocked(rw io.ReadWriter) error {
+	primaryHandle, _, err := tpm2.CreatePrimary(rw, tpm2.HandleOwner, tpm2.PCRSelection{}, "", "", hmacPrimaryKeyTmpl(t.epoch))
+	if err != nil {
+		return fmt.Errorf("CreatePrimary tag key err: %w", err)
+	}
+	defer tpm2.FlushContext(rw, primaryHandle)
+
+	h := sha256.New()
+	h.Write([]byte("tpm-fido-handle-tag-key"))
+	h.Write(t.epoch)
+	tagKey, err := tpmHMAC(rw, primaryHandle, h.Sum(nil))
+	if err != nil {
+		return fmt.Errorf("derive handle tag key err: %w", err)
+	}
+	t.handleTagKey = tagKey
+	return nil
+}
+
+func primaryKeyTmpl(seed, applicationParam, epoch []byte) tpm2.Public {
+	info := make([]byte, 0, len("tpm-fido-application-key")+len(applicationParam)+len(epoch))
+	info = append(info, []byte("tpm-fido-application-key")...)
+	info = append(info, applicationParam...)
+	if len(epoch) > 0 {
+		info = append(info, epoch...)
+	}
 
 	r := hkdf.New(sha256.New, seed, []byte{}, info)
 	unique := tpm2.ECPoint{
@@ -120,7 +182,7 @@ func (t *TPM) RegisterKey(applicationParam []byte) ([]byte, *big.Int, *big.Int, 
 
 	randSeed := mustRand(seedSizeBytes)
 
-	primaryTmpl := primaryKeyTmpl(randSeed, applicationParam)
+	primaryTmpl := primaryKeyTmpl(randSeed, applicationParam, t.epoch)
 
 	childTmpl := tpm2.Public{
 		Type:    tpm2.AlgECC,
@@ -176,20 +238,56 @@ func (t *TPM) RegisterKey(applicationParam []byte) ([]byte, *big.Int, *big.Int, 
 	x := new(big.Int).SetBytes(pub.ECCParameters.Point.XRaw)
 	y := new(big.Int).SetBytes(pub.ECCParameters.Point.YRaw)
 
-	return out.Bytes(), x, y, nil
+	return wrapHandleV2(t.handleTagKey, applicationParam, out.Bytes()), x, y, nil
+}
+
+var handleV2Magic = []byte("TFH2")
+
+func computeHandleTag(tagKey, applicationParam, rawHandle []byte) []byte {
+	mac := hmac.New(sha256.New, tagKey)
+	mac.Write(applicationParam)
+	mac.Write(rawHandle)
+	return mac.Sum(nil)[:16]
+}
+
+func wrapHandleV2(tagKey, applicationParam, rawHandle []byte) []byte {
+	if len(tagKey) == 0 {
+		return rawHandle
+	}
+	tag := computeHandleTag(tagKey, applicationParam, rawHandle)
+	out := make([]byte, 0, len(handleV2Magic)+len(tag)+len(rawHandle))
+	out = append(out, handleV2Magic...)
+	out = append(out, tag...)
+	out = append(out, rawHandle...)
+	return out
+}
+
+func unwrapHandleV2(tagKey, applicationParam, keyHandle []byte) ([]byte, bool, error) {
+	if !bytes.HasPrefix(keyHandle, handleV2Magic) {
+		return keyHandle, false, nil
+	}
+	if len(keyHandle) <= len(handleV2Magic)+16 || len(tagKey) == 0 {
+		return nil, true, fmt.Errorf("invalid key handle")
+	}
+	gotTag := keyHandle[len(handleV2Magic) : len(handleV2Magic)+16]
+	rawHandle := keyHandle[len(handleV2Magic)+16:]
+	wantTag := computeHandleTag(tagKey, applicationParam, rawHandle)
+	if subtle.ConstantTimeCompare(gotTag, wantTag) != 1 {
+		return nil, true, fmt.Errorf("invalid key handle")
+	}
+	return rawHandle, true, nil
 }
 
 func (t *TPM) SignASN1(keyHandle, applicationParam, digest []byte) ([]byte, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	tpm, err := t.open()
+	rawHandle, _, err := unwrapHandleV2(t.handleTagKey, applicationParam, keyHandle)
 	if err != nil {
-		return nil, fmt.Errorf("open tpm err: %w", err)
+		return nil, err
 	}
-	defer tpm.Close()
 
-	dec := lencode.NewDecoder(bytes.NewReader(keyHandle), lencode.SeparatorOpt(separator))
+	dec := lencode.NewDecoder(bytes.NewReader(rawHandle), lencode.SeparatorOpt(separator))
 
 	invalidHandleErr := fmt.Errorf("invalid key handle")
 
@@ -213,7 +311,13 @@ func (t *TPM) SignASN1(keyHandle, applicationParam, digest []byte) ([]byte, erro
 		return nil, invalidHandleErr
 	}
 
-	srkTemplate := primaryKeyTmpl(seed, applicationParam)
+	tpm, err := t.open()
+	if err != nil {
+		return nil, fmt.Errorf("open tpm err: %w", err)
+	}
+	defer tpm.Close()
+
+	srkTemplate := primaryKeyTmpl(seed, applicationParam, t.epoch)
 
 	parentHandle, _, err := tpm2.CreatePrimary(tpm, tpm2.HandleOwner, tpm2.PCRSelection{}, "", "", srkTemplate)
 	if err != nil {
@@ -250,8 +354,13 @@ func (t *TPM) SignASN1(keyHandle, applicationParam, digest []byte) ([]byte, erro
 
 const cmdHMAC = tpmutil.Command(0x00000155)
 
-func hmacPrimaryKeyTmpl() tpm2.Public {
-	unique := sha256.Sum256([]byte("tpm-fido-hmac-secret-v1"))
+func hmacPrimaryKeyTmpl(epoch []byte) tpm2.Public {
+	h := sha256.New()
+	h.Write([]byte("tpm-fido-hmac-secret-v1"))
+	if len(epoch) > 0 {
+		h.Write(epoch)
+	}
+	unique := h.Sum(nil)
 	return tpm2.Public{
 		Type:    tpm2.AlgKeyedHash,
 		NameAlg: tpm2.AlgSHA256,
@@ -321,7 +430,7 @@ func (t *TPM) HMACSecret(keyHandle, applicationParam []byte, userVerified bool, 
 	}
 	defer rw.Close()
 
-	primaryHandle, _, err := tpm2.CreatePrimary(rw, tpm2.HandleOwner, tpm2.PCRSelection{}, "", "", hmacPrimaryKeyTmpl())
+	primaryHandle, _, err := tpm2.CreatePrimary(rw, tpm2.HandleOwner, tpm2.PCRSelection{}, "", "", hmacPrimaryKeyTmpl(t.epoch))
 	if err != nil {
 		return nil, fmt.Errorf("CreatePrimary hmac key err: %w", err)
 	}
@@ -349,6 +458,57 @@ func (t *TPM) HMACSecret(keyHandle, applicationParam []byte, userVerified bool, 
 	}
 
 	return out, nil
+}
+
+// Reset rotates the persisted TPM-mixed epoch and re-derives the handle tag
+// key, cryptographically invalidating all previously issued credentials.
+func (t *TPM) Reset() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	newEpoch := mustRand(16)
+	if t.epochPath != "" {
+		if err := os.MkdirAll(filepath.Dir(t.epochPath), 0o700); err != nil {
+			return fmt.Errorf("mkdir epoch dir: %w", err)
+		}
+		tmp := t.epochPath + ".tmp"
+		if err := os.WriteFile(tmp, newEpoch, 0o600); err != nil {
+			return fmt.Errorf("write epoch tmp: %w", err)
+		}
+		if err := os.Rename(tmp, t.epochPath); err != nil {
+			return fmt.Errorf("rename epoch: %w", err)
+		}
+	}
+	t.epoch = newEpoch
+
+	rw, err := t.open()
+	if err != nil {
+		return fmt.Errorf("open tpm err: %w", err)
+	}
+	defer rw.Close()
+
+	return t.initTagKeyLocked(rw)
+}
+
+// StorageKey derives a 32-byte epoch-independent key from the TPM owner
+// hierarchy for encrypting local state files (residentstore, pinstore).
+func (t *TPM) StorageKey() ([]byte, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	rw, err := t.open()
+	if err != nil {
+		return nil, fmt.Errorf("open tpm err: %w", err)
+	}
+	defer rw.Close()
+
+	primaryHandle, _, err := tpm2.CreatePrimary(rw, tpm2.HandleOwner, tpm2.PCRSelection{}, "", "", hmacPrimaryKeyTmpl(nil))
+	if err != nil {
+		return nil, fmt.Errorf("CreatePrimary storage key err: %w", err)
+	}
+	defer tpm2.FlushContext(rw, primaryHandle)
+
+	return tpmHMAC(rw, primaryHandle, []byte("tpm-fido-storage-key-v1"))
 }
 
 func mustRand(size int) []byte {

@@ -174,7 +174,13 @@ func (s *Store) Count() int {
 	return n
 }
 
-// Delete removes a single credential, identified by rpId+credentialId.
+// Clear removes all discoverable credentials from the store and persists.
+func (s *Store) Clear() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.creds = make(map[string][]Credential)
+	return s.persistLocked()
+}
 // Returns an error if no matching credential exists.
 func (s *Store) Delete(rpID string, credentialID []byte) error {
 	s.mu.Lock()

@@ -31,6 +31,7 @@ const (
 	CmdGetAssertion                = 0x02
 	CmdGetInfo                     = 0x04
 	CmdClientPIN                   = 0x06
+	CmdReset                       = 0x07
 	CmdGetNextAssertion            = 0x08
 	CmdCredentialManagement        = 0x0A
 	CmdCredentialManagementPreview = 0x41

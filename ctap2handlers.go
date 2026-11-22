@@ -56,6 +56,9 @@ func (s *server) handleCbor(parentCtx context.Context, token *fidohid.SoftToken,
 	case ctap2.CmdClientPIN:
 		s.handleClientPIN(parentCtx, token, evt, body)
 
+	case ctap2.CmdReset:
+		s.handleReset(parentCtx, token, evt)
+
 	default:
 		log.Printf("unrecognized CTAP2 command: 0x%02x", cmd)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidCommand)
@@ -1218,6 +1221,64 @@ func (s *server) verifyPinToken(proto int, message, pinUvAuthParam []byte, requi
 	}
 	expected := pinprotocol.AuthenticateForProtocol(proto, tok.value, message)
 	return len(expected) > 0 && subtle.ConstantTimeCompare(expected, pinUvAuthParam) == 1
+}
+
+// handleReset implements CTAP2 authenticatorReset (0x07): after explicit
+// user confirmation, rotates the TPM epoch (invalidating all non-resident and
+// resident keys) and wipes the resident credential and PIN stores.
+func (s *server) handleReset(parentCtx context.Context, token *fidohid.SoftToken, evt fidohid.AuthEvent) {
+	log.Printf("got CTAP2 authenticatorReset")
+
+	pinResultCh, err := s.pe.ConfirmPresence(parentCtx, "FIDO FACTORY RESET - Wipe PIN & ALL credentials?", [32]byte{}, [32]byte{})
+	if err != nil {
+		log.Printf("reset pinentry err: %s", err)
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOperationDenied)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
+	defer cancel()
+
+	select {
+	case result := <-pinResultCh:
+		if !result.OK {
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOperationDenied)
+			return
+		}
+	case <-ctx.Done():
+		if parentCtx.Err() != nil {
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusKeepAliveCancel)
+			return
+		}
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOperationDenied)
+		return
+	}
+
+	if err := s.signer.Reset(); err != nil {
+		log.Printf("signer Reset err: %s", err)
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
+		return
+	}
+	if err := s.resident.Clear(); err != nil {
+		log.Printf("resident Clear err: %s", err)
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
+		return
+	}
+	if err := s.pins.Clear(); err != nil {
+		log.Printf("pins Clear err: %s", err)
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
+		return
+	}
+	s.clearPinToken()
+	s.getAssertionCursorMu.Lock()
+	s.getAssertionCursor = getAssertionCursor{}
+	s.getAssertionCursorMu.Unlock()
+	s.credMgmtCursorMu.Lock()
+	s.credMgmtCursor = credMgmtCursor{}
+	s.credMgmtCursorMu.Unlock()
+
+	log.Printf("authenticatorReset complete")
+	token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusSuccess)
 }
 
 func isAllowedByCredProtect(credProtect int, hasAllowList, userVerified bool) bool {

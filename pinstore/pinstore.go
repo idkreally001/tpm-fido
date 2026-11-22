@@ -113,7 +113,14 @@ func (s *Store) SetPIN(hash []byte) error {
 	return s.persistLocked()
 }
 
-// ResetRetries clears the failed-attempt lockout by restoring the retry
+// Clear wipes the configured PIN and resets the retry counter.
+func (s *Store) Clear() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.s.PINHash = nil
+	s.s.RetriesLeft = maxRetries
+	return s.persistLocked()
+}
 // counter to its maximum, without changing the PIN itself. Real CTAP2
 // authenticators only clear lockout via a full authenticatorReset (which
 // wipes the PIN and all credentials); this is a local-tool convenience that

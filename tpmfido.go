@@ -166,6 +166,8 @@ type Signer interface {
 	RegisterKey(applicationParam []byte) ([]byte, *big.Int, *big.Int, error)
 	SignASN1(keyHandle, applicationParam, digest []byte) ([]byte, error)
 	HMACSecret(keyHandle, applicationParam []byte, userVerified bool, salt1, salt2 []byte) ([]byte, error)
+	Reset() error
+	StorageKey() ([]byte, error)
 	Counter() uint32
 }
 

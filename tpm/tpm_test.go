@@ -52,3 +52,44 @@ func TestTpmHMACWireFormat(t *testing.T) {
 		t.Errorf("got cmd 0x%08x, want 0x%08x", gotCmd, uint32(cmdHMAC))
 	}
 }
+
+func TestHandleV2WrapUnwrapAndFastReject(t *testing.T) {
+	tagKey := bytes.Repeat([]byte{0x11}, 32)
+	appParam := bytes.Repeat([]byte{0x22}, 32)
+	otherApp := bytes.Repeat([]byte{0x33}, 32)
+	raw := []byte("raw-lencode-handle-payload")
+
+	wrapped := wrapHandleV2(tagKey, appParam, raw)
+	got, isV2, err := unwrapHandleV2(tagKey, appParam, wrapped)
+	if err != nil || !isV2 || !bytes.Equal(got, raw) {
+		t.Fatalf("expected valid v2 unwrap, got isV2=%v err=%v", isV2, err)
+	}
+
+	// Wrong RP hash must fail.
+	if _, _, err := unwrapHandleV2(tagKey, otherApp, wrapped); err == nil {
+		t.Fatal("expected wrong applicationParam to fail v2 tag check")
+	}
+
+	// Tampered handle must fail.
+	tampered := append([]byte(nil), wrapped...)
+	tampered[len(tampered)-1] ^= 0xff
+	if _, _, err := unwrapHandleV2(tagKey, appParam, tampered); err == nil {
+		t.Fatal("expected tampered handle to fail v2 tag check")
+	}
+
+	// Legacy handle (no TFH2 prefix) passes through with isV2=false.
+	gotLegacy, isV2, err := unwrapHandleV2(tagKey, appParam, raw)
+	if err != nil || isV2 || !bytes.Equal(gotLegacy, raw) {
+		t.Fatalf("expected legacy handle passthrough, got isV2=%v err=%v", isV2, err)
+	}
+}
+
+func TestEpochMixingInPrimaryKeyTmpl(t *testing.T) {
+	seed := bytes.Repeat([]byte{0xAA}, 20)
+	app := bytes.Repeat([]byte{0xBB}, 32)
+	tEmpty := primaryKeyTmpl(seed, app, nil)
+	tEpoch := primaryKeyTmpl(seed, app, []byte("epoch-1"))
+	if bytes.Equal(tEmpty.ECCParameters.Point.XRaw, tEpoch.ECCParameters.Point.XRaw) {
+		t.Fatal("expected non-empty epoch to change primaryKeyTmpl unique point")
+	}
+}
