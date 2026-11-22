@@ -445,12 +445,13 @@ func TestEncodeGetAssertionResponseNumberOfCredentials(t *testing.T) {
 }
 
 func TestEncodeEnumerateCredentialResponseDisplayName(t *testing.T) {
-	dataWith, err := EncodeEnumerateCredentialResponse([]byte("cred1"), []byte("uid1"), "alice", "Alice Smith", 1, true)
+	dataWith, err := EncodeEnumerateCredentialResponse([]byte("cred1"), []byte("uid1"), "alice", "Alice Smith", CredProtectUVRequired, 1, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var decodedWith struct {
-		User userEntity `cbor:"6,keyasint"`
+		User        userEntity `cbor:"6,keyasint"`
+		CredProtect int        `cbor:"10,keyasint"`
 	}
 	if err := cbor.Unmarshal(dataWith, &decodedWith); err != nil {
 		t.Fatal(err)
@@ -458,19 +459,26 @@ func TestEncodeEnumerateCredentialResponseDisplayName(t *testing.T) {
 	if decodedWith.User.DisplayName != "Alice Smith" {
 		t.Errorf("got DisplayName=%q, want %q", decodedWith.User.DisplayName, "Alice Smith")
 	}
+	if decodedWith.CredProtect != CredProtectUVRequired {
+		t.Errorf("got CredProtect=%d, want %d", decodedWith.CredProtect, CredProtectUVRequired)
+	}
 
-	dataWithout, err := EncodeEnumerateCredentialResponse([]byte("cred1"), []byte("uid1"), "alice", "", 1, true)
+	dataWithout, err := EncodeEnumerateCredentialResponse([]byte("cred1"), []byte("uid1"), "alice", "", 0, 1, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var rawWithout struct {
-		User map[string]interface{} `cbor:"6,keyasint"`
+		User        map[string]interface{} `cbor:"6,keyasint"`
+		CredProtect *int                   `cbor:"10,keyasint"`
 	}
 	if err := cbor.Unmarshal(dataWithout, &rawWithout); err != nil {
 		t.Fatal(err)
 	}
 	if _, exists := rawWithout.User["displayName"]; exists {
 		t.Errorf("expected displayName to be omitted when empty")
+	}
+	if rawWithout.CredProtect != nil {
+		t.Errorf("expected credProtect to be omitted when 0")
 	}
 }
 
@@ -485,8 +493,8 @@ func TestEncodeGetInfoAdvertisesHmacSecret(t *testing.T) {
 	if err := cbor.Unmarshal(body, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if len(decoded.Extensions) != 1 || decoded.Extensions[0] != "hmac-secret" {
-		t.Fatalf("got Extensions=%v, want [hmac-secret]", decoded.Extensions)
+	if len(decoded.Extensions) != 2 || decoded.Extensions[0] != "credProtect" || decoded.Extensions[1] != "hmac-secret" {
+		t.Fatalf("got Extensions=%v, want [credProtect hmac-secret]", decoded.Extensions)
 	}
 }
 
@@ -560,5 +568,42 @@ func TestDecodeGetAssertionHmacSecret(t *testing.T) {
 	}
 	if len(decoded.HmacSecret.SaltEnc) != 32 || len(decoded.HmacSecret.SaltAuth) != 16 {
 		t.Errorf("unexpected salt lengths: enc=%d auth=%d", len(decoded.HmacSecret.SaltEnc), len(decoded.HmacSecret.SaltAuth))
+	}
+}
+
+func TestDecodeMakeCredentialCredProtect(t *testing.T) {
+	cases := []struct {
+		name string
+		ext  map[string]interface{}
+		want int
+	}{
+		{"omitted", nil, 0},
+		{"level1", map[string]interface{}{"credProtect": 1}, 1},
+		{"level2", map[string]interface{}{"credProtect": 2}, 2},
+		{"level3", map[string]interface{}{"credProtect": 3}, 3},
+		{"invalid_zero", map[string]interface{}{"credProtect": 0}, -1},
+		{"invalid_four", map[string]interface{}{"credProtect": 4}, -1},
+		{"invalid_type", map[string]interface{}{"credProtect": "high"}, -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := makeCredentialCbor{
+				ClientDataHash: bytes.Repeat([]byte{1}, 32),
+				RP:             rpEntity{ID: "example.com"},
+				User:           userEntity{ID: []byte("user1")},
+				Extensions:     tc.ext,
+			}
+			body, err := cbor.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoded, err := DecodeMakeCredentialRequest(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if decoded.CredProtect != tc.want {
+				t.Errorf("got CredProtect=%d, want %d", decoded.CredProtect, tc.want)
+			}
+		})
 	}
 }

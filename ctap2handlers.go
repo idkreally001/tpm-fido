@@ -72,6 +72,12 @@ func (s *server) handleMakeCredential(parentCtx context.Context, token *fidohid.
 
 	log.Printf("got CTAP2 MakeCredential site=%s rk=%v user=%s", req.RP.ID, req.ResidentKey, req.User.Name)
 
+	if req.CredProtect < 0 || req.CredProtect > ctap2.CredProtectUVRequired {
+		log.Printf("rejecting MakeCredential with invalid credProtect=%d site=%s", req.CredProtect, req.RP.ID)
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
+		return
+	}
+
 	if req.ResidentKey && len(req.User.ID) == 0 {
 		// residentstore.Put keys credentials by rpId+userId; an empty
 		// userId would collide with (and silently clobber) any other
@@ -201,8 +207,14 @@ func (s *server) handleMakeCredential(parentCtx context.Context, token *fidohid.
 	// the pinentry presence tap -- UV must never be reported true unless a
 	// PIN was genuinely verified for this request.
 	var extOut map[string]interface{}
-	if req.HmacSecret {
-		extOut = map[string]interface{}{"hmac-secret": true}
+	if req.HmacSecret || req.CredProtect > 0 {
+		extOut = make(map[string]interface{})
+		if req.HmacSecret {
+			extOut["hmac-secret"] = true
+		}
+		if req.CredProtect > 0 {
+			extOut["credProtect"] = req.CredProtect
+		}
 	}
 	authData, err := ctap2.BuildAuthDataWithExtensions(req.RP.ID, true, userVerified, s.signer.Counter(), credID, pubKeyX, pubKeyY, extOut)
 	if err != nil {
@@ -236,6 +248,7 @@ func (s *server) handleMakeCredential(parentCtx context.Context, token *fidohid.
 			UserName:        req.User.Name,
 			UserDisplayName: req.User.DisplayName,
 			KeyHandle:       keyHandle,
+			CredProtect:     req.CredProtect,
 		}
 		if err := s.resident.Put(cred); err != nil {
 			log.Printf("persist resident credential err: %s", err)
@@ -264,62 +277,7 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 	s.getAssertionCursor = getAssertionCursor{}
 	s.getAssertionCursorMu.Unlock()
 
-	rpIDHash := sha256.Sum256([]byte(req.RPID))
-
-	var credID []byte
-	var userID []byte
-	var userName string
-	var userDisplayName string
-	var numCredentials int
-	var creds []residentstore.Credential
-
-	if len(req.AllowList) > 0 {
-		// Non-discoverable flow: the RP handed us one or more candidate
-		// credential IDs (e.g. from stored credentials for multiple
-		// authenticators); only one of them is ours. Probe each with a
-		// dummy signature -- same technique handleAuthenticate uses for
-		// the U2F path -- and use the first one this signer recognizes,
-		// rather than blindly assuming AllowList[0] is ours.
-		dummySig := sha256.Sum256([]byte("meticulously-Bacardi"))
-		for _, cand := range req.AllowList {
-			if _, err := s.signer.SignASN1(cand, rpIDHash[:], dummySig[:]); err == nil {
-				credID = cand
-				break
-			}
-		}
-		if credID == nil {
-			log.Printf("no allowList credential recognized for site=%s", req.RPID)
-			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusNoCredentials)
-			return
-		}
-	} else {
-		// Discoverable flow: look up resident credentials for this rpId.
-		creds = s.resident.ByRPID(req.RPID)
-		if len(creds) == 0 {
-			log.Printf("no resident credentials for rpId=%s", req.RPID)
-			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusNoCredentials)
-			return
-		}
-
-		// When multiple accounts are registered for the same rpId, return
-		// the first account; cursor for getNextAssertion is populated only
-		// after UV and UP checks succeed.
-		cred := creds[0]
-		credID = cred.CredentialID
-		userID = cred.UserID
-		userName = cred.UserName
-		userDisplayName = cred.UserDisplayName
-		numCredentials = len(creds)
-	}
-
-	// userVerified reflects an actual pinUvAuthParam check against the
-	// current pinToken, never the pinentry presence tap below -- a tap
-	// only proves presence, not that the user's PIN was verified. Verify
-	// pinUvAuthParam whenever the platform sent one, regardless of
-	// options.uv -- real platforms signal UV intent by sending the param,
-	// not necessarily by also setting options.uv (see the longer comment
-	// in handleMakeCredential for why gating on options.uv alone is
-	// wrong).
+	// Verify UV before credential lookup so credProtect filtering can use userVerified.
 	userVerified := false
 	if len(req.PinUvAuthParam) > 0 {
 		if req.PinUvAuthProtocol != 1 {
@@ -337,6 +295,61 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 		log.Printf("GetAssertion site=%s: uv required, no pinUvAuthParam supplied", req.RPID)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinRequired)
 		return
+	}
+
+	rpIDHash := sha256.Sum256([]byte(req.RPID))
+
+	var credID []byte
+	var userID []byte
+	var userName string
+	var userDisplayName string
+	var numCredentials int
+	var creds []residentstore.Credential
+
+	if len(req.AllowList) > 0 {
+		// Non-discoverable flow: the RP handed us one or more candidate
+		// credential IDs (e.g. from stored credentials for multiple
+		// authenticators); only one of them is ours. Probe each with a
+		// dummy signature -- same technique handleAuthenticate uses for
+		// the U2F path -- and use the first one this signer recognizes,
+		// rather than blindly assuming AllowList[0] is ours.
+		residentByID := make(map[string]int)
+		for _, rc := range s.resident.ByRPID(req.RPID) {
+			residentByID[string(rc.CredentialID)] = rc.CredProtect
+		}
+		dummySig := sha256.Sum256([]byte("meticulously-Bacardi"))
+		for _, cand := range req.AllowList {
+			if cp, ok := residentByID[string(cand)]; ok && !isAllowedByCredProtect(cp, true, userVerified) {
+				continue
+			}
+			if _, err := s.signer.SignASN1(cand, rpIDHash[:], dummySig[:]); err == nil {
+				credID = cand
+				break
+			}
+		}
+		if credID == nil {
+			log.Printf("no allowList credential recognized for site=%s", req.RPID)
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusNoCredentials)
+			return
+		}
+	} else {
+		// Discoverable flow: look up resident credentials for this rpId.
+		creds = filterCredentialsByCredProtect(s.resident.ByRPID(req.RPID), userVerified)
+		if len(creds) == 0 {
+			log.Printf("no eligible resident credentials for rpId=%s (uv=%v)", req.RPID, userVerified)
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusNoCredentials)
+			return
+		}
+
+		// When multiple accounts are registered for the same rpId, return
+		// the first account; cursor for getNextAssertion is populated only
+		// after UV and UP checks succeed.
+		cred := creds[0]
+		credID = cred.CredentialID
+		userID = cred.UserID
+		userName = cred.UserName
+		userDisplayName = cred.UserDisplayName
+		numCredentials = len(creds)
 	}
 
 	var hmacSharedSecret, hmacSalt1, hmacSalt2 []byte
@@ -670,7 +683,7 @@ func (s *server) handleCredentialManagement(parentCtx context.Context, token *fi
 		s.credMgmtCursor.creds = creds
 		s.credMgmtCursor.credIdx = 1
 		s.credMgmtCursorMu.Unlock()
-		resp, err := ctap2.EncodeEnumerateCredentialResponse(creds[0].CredentialID, creds[0].UserID, creds[0].UserName, creds[0].UserDisplayName, len(creds), true)
+		resp, err := ctap2.EncodeEnumerateCredentialResponse(creds[0].CredentialID, creds[0].UserID, creds[0].UserName, creds[0].UserDisplayName, creds[0].CredProtect, len(creds), true)
 		if err != nil {
 			log.Printf("EncodeEnumerateCredentialResponse err: %s", err)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -688,7 +701,7 @@ func (s *server) handleCredentialManagement(parentCtx context.Context, token *fi
 		cred := s.credMgmtCursor.creds[s.credMgmtCursor.credIdx]
 		s.credMgmtCursor.credIdx++
 		s.credMgmtCursorMu.Unlock()
-		resp, err := ctap2.EncodeEnumerateCredentialResponse(cred.CredentialID, cred.UserID, cred.UserName, cred.UserDisplayName, 0, false)
+		resp, err := ctap2.EncodeEnumerateCredentialResponse(cred.CredentialID, cred.UserID, cred.UserName, cred.UserDisplayName, cred.CredProtect, 0, false)
 		if err != nil {
 			log.Printf("EncodeEnumerateCredentialResponse err: %s", err)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -1186,4 +1199,30 @@ func (s *server) verifyPinToken(message, pinUvAuthParam []byte, requiredPerm int
 	}
 	expected := pinprotocol.Authenticate(tok.value, message)
 	return subtle.ConstantTimeCompare(expected, pinUvAuthParam) == 1
+}
+
+func isAllowedByCredProtect(credProtect int, hasAllowList, userVerified bool) bool {
+	if userVerified {
+		return true
+	}
+	switch credProtect {
+	case 0, ctap2.CredProtectUVOptional:
+		return true
+	case ctap2.CredProtectUVOptionalWithCredentialIDList:
+		return hasAllowList
+	case ctap2.CredProtectUVRequired:
+		return false
+	default:
+		return false
+	}
+}
+
+func filterCredentialsByCredProtect(creds []residentstore.Credential, userVerified bool) []residentstore.Credential {
+	out := make([]residentstore.Credential, 0, len(creds))
+	for _, c := range creds {
+		if isAllowedByCredProtect(c.CredProtect, false, userVerified) {
+			out = append(out, c)
+		}
+	}
+	return out
 }

@@ -71,6 +71,13 @@ const (
 	StatusOther                  byte = 0x7F
 )
 
+// CTAP 2.1 credProtect policy levels (§12.1).
+const (
+	CredProtectUVOptional                     = 1
+	CredProtectUVOptionalWithCredentialIDList = 2
+	CredProtectUVRequired                     = 3
+)
+
 // CTAP 2.1 pinUvAuthToken permission bits (§6.5.5).
 const (
 	PermMakeCredential       = 0x01 // mc
@@ -133,7 +140,7 @@ func EncodeGetInfoResponse(clientPinSet, internalUV bool) ([]byte, error) {
 
 	resp := getInfoResponse{
 		Versions:           versions,
-		Extensions:         []string{"hmac-secret"},
+		Extensions:         []string{"credProtect", "hmac-secret"},
 		AAGUID:             AAGUID[:],
 		Options:            options,
 		PinUvAuthProtocols: []int{1},
@@ -166,6 +173,7 @@ type MakeCredentialRequest struct {
 	PubKeyCredParams  []pubKeyCredParam
 	ExcludeList       [][]byte
 	HmacSecret        bool
+	CredProtect       int
 	ResidentKey       bool
 	UserVerification  bool
 	PinUvAuthParam    []byte
@@ -212,6 +220,30 @@ func DecodeMakeCredentialRequest(body []byte) (*MakeCredentialRequest, error) {
 	if req.Extensions != nil {
 		if v, ok := req.Extensions["hmac-secret"].(bool); ok && v {
 			out.HmacSecret = true
+		}
+		if rawCP, exists := req.Extensions["credProtect"]; exists {
+			switch v := rawCP.(type) {
+			case uint64:
+				if v >= CredProtectUVOptional && v <= CredProtectUVRequired {
+					out.CredProtect = int(v)
+				} else {
+					out.CredProtect = -1
+				}
+			case int64:
+				if v >= CredProtectUVOptional && v <= CredProtectUVRequired {
+					out.CredProtect = int(v)
+				} else {
+					out.CredProtect = -1
+				}
+			case int:
+				if v >= CredProtectUVOptional && v <= CredProtectUVRequired {
+					out.CredProtect = v
+				} else {
+					out.CredProtect = -1
+				}
+			default:
+				out.CredProtect = -1
+			}
 		}
 	}
 
@@ -586,15 +618,17 @@ type enumerateCredsResponse struct {
 	User         userEntity     `cbor:"6,keyasint"`
 	CredentialID credDescriptor `cbor:"7,keyasint"`
 	TotalCreds   int            `cbor:"9,keyasint,omitempty"`
+	CredProtect  int            `cbor:"10,keyasint,omitempty"`
 }
 
 // EncodeEnumerateCredentialResponse builds one response entry for
 // enumerateCredentialsBegin/enumerateCredentialsGetNextCredential.
 // totalCreds is only sent on the first (Begin) response for that rpId.
-func EncodeEnumerateCredentialResponse(credID []byte, userID []byte, userName, userDisplayName string, totalCreds int, includeTotal bool) ([]byte, error) {
+func EncodeEnumerateCredentialResponse(credID []byte, userID []byte, userName, userDisplayName string, credProtect, totalCreds int, includeTotal bool) ([]byte, error) {
 	resp := enumerateCredsResponse{
 		User:         userEntity{ID: userID, Name: userName, DisplayName: userDisplayName},
 		CredentialID: credDescriptor{Type: "public-key", ID: credID},
+		CredProtect:  credProtect,
 	}
 	if includeTotal {
 		resp.TotalCreds = totalCreds

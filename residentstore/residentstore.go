@@ -23,6 +23,7 @@ type Credential struct {
 	UserDisplayName string `json:"user_display_name,omitempty"`
 	KeyHandle       []byte `json:"key_handle"`
 	SignCount       uint32 `json:"sign_count"`
+	CredProtect     int    `json:"cred_protect,omitempty"`
 }
 
 type Store struct {
