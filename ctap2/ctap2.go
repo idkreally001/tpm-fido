@@ -46,22 +46,26 @@ const (
 	CredMgmtSubDeleteCredential          = 0x06
 )
 
-// CTAP2 status codes (subset).
+// CTAP2 status codes.
 const (
-	StatusSuccess            byte = 0x00
-	StatusInvalidCommand     byte = 0x01
-	StatusInvalidParameter   byte = 0x02
-	StatusInvalidCredential  byte = 0x22
-	StatusMissingParameter   byte = 0x14
-	StatusCredentialExcluded byte = 0x19
-	StatusKeepAliveCancel    byte = 0x2D
-	StatusNoCredentials      byte = 0x2E
-	StatusOperationDenied    byte = 0x27
-	StatusUnsupportedOption  byte = 0x2C
-	StatusPinBlocked         byte = 0x32 // PIN/UV retries exhausted; authenticator locked out
-	StatusPinAuthInvalid     byte = 0x33 // pinUvAuthParam was supplied but did not verify
-	StatusPinRequired        byte = 0x36 // pinUvAuthParam was required but not supplied at all
-	StatusOther              byte = 0x7F
+	StatusSuccess                byte = 0x00
+	StatusInvalidCommand         byte = 0x01
+	StatusInvalidParameter       byte = 0x02
+	StatusInvalidCredential      byte = 0x22
+	StatusMissingParameter       byte = 0x14
+	StatusCredentialExcluded     byte = 0x19
+	StatusOperationDenied        byte = 0x27
+	StatusUnsupportedOption      byte = 0x2C
+	StatusKeepAliveCancel        byte = 0x2D
+	StatusNoCredentials          byte = 0x2E
+	StatusPinInvalid             byte = 0x31 // Wrong PIN provided
+	StatusPinBlocked             byte = 0x32 // PIN/UV retries exhausted; authenticator locked out
+	StatusPinAuthInvalid         byte = 0x33 // pinUvAuthParam was supplied but did not verify
+	StatusPinAuthBlocked         byte = 0x34 // pinAuth blocked
+	StatusPinNotSet              byte = 0x35 // No PIN configured
+	StatusPinRequired            byte = 0x36 // pinUvAuthParam was required but not supplied at all
+	StatusPinPolicyViolation     byte = 0x37 // PIN does not meet policy requirements (e.g. min 4 bytes)
+	StatusOther                  byte = 0x7F
 )
 
 // arbitrary but fixed AAGUID identifying this authenticator model.
@@ -360,10 +364,11 @@ func DecodeGetAssertionRequest(body []byte) (*GetAssertionRequest, error) {
 }
 
 type getAssertionResponse struct {
-	Credential credDescriptor `cbor:"1,keyasint"`
-	AuthData   []byte         `cbor:"2,keyasint"`
-	Signature  []byte         `cbor:"3,keyasint"`
-	User       *userEntity    `cbor:"4,keyasint,omitempty"`
+	Credential          credDescriptor `cbor:"1,keyasint"`
+	AuthData            []byte         `cbor:"2,keyasint"`
+	Signature           []byte         `cbor:"3,keyasint"`
+	User                *userEntity    `cbor:"4,keyasint,omitempty"`
+	NumberOfCredentials int            `cbor:"5,keyasint,omitempty"`
 }
 
 // EncodeGetAssertionResponse builds the CBOR response body for
@@ -371,7 +376,9 @@ type getAssertionResponse struct {
 // (resident) credentials per the WebAuthn spec; the user (field 4) is
 // omitted entirely when userID is empty, since CTAP2 requires it be absent
 // rather than present-with-null for non-discoverable assertions.
-func EncodeGetAssertionResponse(credID []byte, authData []byte, sig []byte, userID []byte, userName string) ([]byte, error) {
+// numberOfCredentials (>1) indicates multiple resident accounts are available,
+// prompting the client to request remaining assertions via getNextAssertion.
+func EncodeGetAssertionResponse(credID []byte, authData []byte, sig []byte, userID []byte, userName, userDisplayName string, numberOfCredentials int) ([]byte, error) {
 	resp := getAssertionResponse{
 		Credential: credDescriptor{Type: "public-key", ID: credID},
 		AuthData:   authData,
@@ -379,9 +386,13 @@ func EncodeGetAssertionResponse(credID []byte, authData []byte, sig []byte, user
 	}
 	if len(userID) > 0 {
 		resp.User = &userEntity{
-			ID:   userID,
-			Name: userName,
+			ID:          userID,
+			Name:        userName,
+			DisplayName: userDisplayName,
 		}
+	}
+	if numberOfCredentials > 1 {
+		resp.NumberOfCredentials = numberOfCredentials
 	}
 	return ctap2EncMode.Marshal(resp)
 }
@@ -543,6 +554,9 @@ const (
 	// internal UV is usable; if we reject it, Chrome abandons the
 	// authenticator and falls back to other transports.
 	ClientPINSubGetUVRetries = 0x07
+	// ClientPINSubGetPinTokenWithPermissions (0x09) is the CTAP 2.1
+	// getPinUvAuthTokenUsingPinWithPermissions variant.
+	ClientPINSubGetPinTokenWithPermissions = 0x09
 )
 
 type coseKeyPub struct {

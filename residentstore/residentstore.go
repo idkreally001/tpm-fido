@@ -16,12 +16,13 @@ import (
 )
 
 type Credential struct {
-	CredentialID []byte `json:"credential_id"`
-	RPID         string `json:"rp_id"`
-	UserID       []byte `json:"user_id"`
-	UserName     string `json:"user_name"`
-	KeyHandle    []byte `json:"key_handle"`
-	SignCount    uint32 `json:"sign_count"`
+	CredentialID    []byte `json:"credential_id"`
+	RPID            string `json:"rp_id"`
+	UserID          []byte `json:"user_id"`
+	UserName        string `json:"user_name"`
+	UserDisplayName string `json:"user_display_name,omitempty"`
+	KeyHandle       []byte `json:"key_handle"`
+	SignCount       uint32 `json:"sign_count"`
 }
 
 type Store struct {

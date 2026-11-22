@@ -70,6 +70,11 @@ type server struct {
 	credMgmtCursorMu sync.Mutex
 	credMgmtCursor   credMgmtCursor
 
+	// getAssertionCursor holds remaining credentials when an RP has multiple
+	// resident credentials, to serve authenticatorGetNextAssertion (0x08).
+	getAssertionCursorMu sync.Mutex
+	getAssertionCursor   getAssertionCursor
+
 	// keyAgreement is this authenticator's ECDH keypair for CTAP2 PIN/UV
 	// Auth Protocol One. Generated once at process start and reused for
 	// every getKeyAgreement call, matching how real authenticators behave
@@ -114,6 +119,15 @@ type credMgmtCursor struct {
 	rpIdx   int
 	creds   []residentstore.Credential
 	credIdx int
+}
+
+type getAssertionCursor struct {
+	rpID           string
+	clientDataHash []byte
+	userVerified   bool
+	userPresence   bool
+	creds          []residentstore.Credential
+	credIdx        int
 }
 
 type Signer interface {

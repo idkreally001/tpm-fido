@@ -402,3 +402,44 @@ func TestDecodeGetAssertionRequestValidation(t *testing.T) {
 		t.Fatal("expected error for invalid clientDataHash length")
 	}
 }
+
+func TestEncodeGetAssertionResponseNumberOfCredentials(t *testing.T) {
+	credID := []byte("cred1")
+	authData := []byte("authdata")
+	sig := []byte("sig")
+	userID := []byte("uid1")
+
+	// Single credential: numberOfCredentials should be omitted
+	data1, err := EncodeGetAssertionResponse(credID, authData, sig, userID, "user1", "User One", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp1 map[int]cbor.RawMessage
+	if err := cbor.Unmarshal(data1, &resp1); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := resp1[5]; exists {
+		t.Errorf("expected field 5 (numberOfCredentials) to be omitted for single cred, but found it")
+	}
+
+	// Multiple credentials: numberOfCredentials = 3
+	data2, err := EncodeGetAssertionResponse(credID, authData, sig, userID, "user1", "User One", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp2 map[int]cbor.RawMessage
+	if err := cbor.Unmarshal(data2, &resp2); err != nil {
+		t.Fatal(err)
+	}
+	rawNum, exists := resp2[5]
+	if !exists {
+		t.Fatal("expected field 5 (numberOfCredentials) to be present for multiple creds")
+	}
+	var num int
+	if err := cbor.Unmarshal(rawNum, &num); err != nil {
+		t.Fatal(err)
+	}
+	if num != 3 {
+		t.Errorf("got numberOfCredentials = %d, want 3", num)
+	}
+}
