@@ -92,23 +92,48 @@ type server struct {
 	cborRateLimit *rateLimiter
 
 	// pinToken is the current pinUvAuthToken, minted fresh on each
-	// successful getPINToken exchange and required (as a valid HMAC key
-	// over the request) for privileged operations. Cleared to nil on
-	// process start; a real PIN entry is required after every restart.
+	// successful getPINToken/getUvToken exchange and required (as a valid
+	// HMAC key over the request) for privileged operations. Cleared to empty
+	// on process start; a real PIN/UV entry is required after every restart.
 	// Guarded by pinTokenMu since it's read/written from both the main
 	// CTAP2/HID loop goroutine and the ctlsocket connection goroutines
 	// (ChangePIN invalidates it from the latter).
 	pinTokenMu sync.Mutex
-	pinToken   []byte
+	pinToken   pinTokenState
 }
 
-func (s *server) setPinToken(tok []byte) {
+const (
+	pinTokenTTL           = 5 * time.Minute
+	getAssertionCursorTTL = 30 * time.Second
+)
+
+type pinTokenState struct {
+	value       []byte
+	permissions int
+	rpID        string
+	expiresAt   time.Time
+}
+
+func (s *server) setPinToken(tok []byte, permissions int, rpID string) {
 	s.pinTokenMu.Lock()
-	s.pinToken = tok
+	if len(tok) == 0 {
+		s.pinToken = pinTokenState{}
+	} else {
+		s.pinToken = pinTokenState{
+			value:       append([]byte(nil), tok...),
+			permissions: permissions,
+			rpID:        rpID,
+			expiresAt:   time.Now().Add(pinTokenTTL),
+		}
+	}
 	s.pinTokenMu.Unlock()
 }
 
-func (s *server) getPinToken() []byte {
+func (s *server) clearPinToken() {
+	s.setPinToken(nil, 0, "")
+}
+
+func (s *server) getPinToken() pinTokenState {
 	s.pinTokenMu.Lock()
 	defer s.pinTokenMu.Unlock()
 	return s.pinToken
@@ -128,6 +153,7 @@ type getAssertionCursor struct {
 	userPresence   bool
 	creds          []residentstore.Credential
 	credIdx        int
+	deadline       time.Time
 }
 
 type Signer interface {

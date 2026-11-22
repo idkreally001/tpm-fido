@@ -157,7 +157,7 @@ func (s *server) handleCtlRequest(method string, params json.RawMessage) (interf
 		}
 		// Any previously issued CTAP2 pinUvAuthToken is invalidated by a
 		// PIN change, same as the ClientPIN changePIN subcommand.
-		s.setPinToken(nil)
+		s.clearPinToken()
 		return struct{}{}, nil
 
 	case MethodResetPINRetries:

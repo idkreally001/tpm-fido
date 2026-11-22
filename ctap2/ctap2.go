@@ -58,6 +58,7 @@ const (
 	StatusUnsupportedOption      byte = 0x2C
 	StatusKeepAliveCancel        byte = 0x2D
 	StatusNoCredentials          byte = 0x2E
+	StatusNotAllowed             byte = 0x30
 	StatusPinInvalid             byte = 0x31 // Wrong PIN provided
 	StatusPinBlocked             byte = 0x32 // PIN/UV retries exhausted; authenticator locked out
 	StatusPinAuthInvalid         byte = 0x33 // pinUvAuthParam was supplied but did not verify
@@ -65,7 +66,16 @@ const (
 	StatusPinNotSet              byte = 0x35 // No PIN configured
 	StatusPinRequired            byte = 0x36 // pinUvAuthParam was required but not supplied at all
 	StatusPinPolicyViolation     byte = 0x37 // PIN does not meet policy requirements (e.g. min 4 bytes)
+	StatusUnauthorizedPermission byte = 0x40
 	StatusOther                  byte = 0x7F
+)
+
+// CTAP 2.1 pinUvAuthToken permission bits (§6.5.5).
+const (
+	PermMakeCredential       = 0x01 // mc
+	PermGetAssertion         = 0x02 // ga
+	PermCredentialManagement = 0x04 // cm
+	PermSupportedMask        = PermMakeCredential | PermGetAssertion | PermCredentialManagement
 )
 
 // arbitrary but fixed AAGUID identifying this authenticator model.
@@ -140,8 +150,8 @@ type rpEntity struct {
 
 type userEntity struct {
 	ID          []byte `cbor:"id"`
-	Name        string `cbor:"name"`
-	DisplayName string `cbor:"displayName"`
+	Name        string `cbor:"name,omitempty"`
+	DisplayName string `cbor:"displayName,omitempty"`
 }
 
 // MakeCredentialRequest is the decoded subset of the CTAP2
@@ -519,9 +529,9 @@ type enumerateCredsResponse struct {
 // EncodeEnumerateCredentialResponse builds one response entry for
 // enumerateCredentialsBegin/enumerateCredentialsGetNextCredential.
 // totalCreds is only sent on the first (Begin) response for that rpId.
-func EncodeEnumerateCredentialResponse(credID []byte, userID []byte, userName string, totalCreds int, includeTotal bool) ([]byte, error) {
+func EncodeEnumerateCredentialResponse(credID []byte, userID []byte, userName, userDisplayName string, totalCreds int, includeTotal bool) ([]byte, error) {
 	resp := enumerateCredsResponse{
-		User:         userEntity{ID: userID, Name: userName},
+		User:         userEntity{ID: userID, Name: userName, DisplayName: userDisplayName},
 		CredentialID: credDescriptor{Type: "public-key", ID: credID},
 	}
 	if includeTotal {
@@ -533,8 +543,8 @@ func EncodeEnumerateCredentialResponse(credID []byte, userID []byte, userName st
 // authenticatorClientPIN subcommands (CTAP2 spec §6.5.5) this authenticator
 // implements. getPINToken (0x05) is the pre-2.1 alias for
 // getPinUvAuthTokenUsingPinWithPermissions and is what libfido2 uses by
-// default; the newer permissions-scoped variant (0x09) is not implemented
-// since this authenticator has no permission-scoping to enforce.
+// default; the newer permissions-scoped variant (0x09) is also implemented
+// with permission and RP ID scoping.
 // getPINRetries (0x01) is called by some platforms (e.g. Chrome) before
 // getKeyAgreement to decide whether/how to prompt for a PIN.
 const (

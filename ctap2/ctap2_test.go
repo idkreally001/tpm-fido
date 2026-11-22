@@ -443,3 +443,33 @@ func TestEncodeGetAssertionResponseNumberOfCredentials(t *testing.T) {
 		t.Errorf("got numberOfCredentials = %d, want 3", num)
 	}
 }
+
+func TestEncodeEnumerateCredentialResponseDisplayName(t *testing.T) {
+	dataWith, err := EncodeEnumerateCredentialResponse([]byte("cred1"), []byte("uid1"), "alice", "Alice Smith", 1, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decodedWith struct {
+		User userEntity `cbor:"6,keyasint"`
+	}
+	if err := cbor.Unmarshal(dataWith, &decodedWith); err != nil {
+		t.Fatal(err)
+	}
+	if decodedWith.User.DisplayName != "Alice Smith" {
+		t.Errorf("got DisplayName=%q, want %q", decodedWith.User.DisplayName, "Alice Smith")
+	}
+
+	dataWithout, err := EncodeEnumerateCredentialResponse([]byte("cred1"), []byte("uid1"), "alice", "", 1, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawWithout struct {
+		User map[string]interface{} `cbor:"6,keyasint"`
+	}
+	if err := cbor.Unmarshal(dataWithout, &rawWithout); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := rawWithout.User["displayName"]; exists {
+		t.Errorf("expected displayName to be omitted when empty")
+	}
+}

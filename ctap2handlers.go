@@ -82,6 +82,42 @@ func (s *server) handleMakeCredential(parentCtx context.Context, token *fidohid.
 		return
 	}
 
+	// The platform signals it wants user verification in one of two ways:
+	// the legacy options.uv boolean (req.UserVerification), or -- what
+	// real CTAP2 platforms (Chrome, Firefox) actually send -- by
+	// including pinUvAuthParam directly, having already gone through
+	// clientPIN/getPINToken, without necessarily also setting options.uv.
+	// Gating this purely on req.UserVerification (as an earlier version
+	// of this code did) meant a platform that only sent pinUvAuthParam
+	// was silently treated as not requiring UV: the pinUvAuthParam was
+	// simply ignored, MakeCredential proceeded as presence-only, and the
+	// resulting authData had UV=0 even though the platform did everything
+	// right and the RP required uv:"required". So: verify pinUvAuthParam
+	// whenever it's present, regardless of options.uv; only treat
+	// options.uv=true with no param as the "go get a token" case.
+	userVerified := false
+	if len(req.PinUvAuthParam) > 0 {
+		if req.PinUvAuthProtocol != 1 {
+			log.Printf("MakeCredential site=%s: unsupported pinUvAuthProtocol %d", req.RP.ID, req.PinUvAuthProtocol)
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
+			return
+		}
+		if !s.verifyPinToken(req.ClientDataHash, req.PinUvAuthParam, ctap2.PermMakeCredential, req.RP.ID) {
+			log.Printf("MakeCredential site=%s: pinUvAuthParam did not verify", req.RP.ID)
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinAuthInvalid)
+			return
+		}
+		userVerified = true
+	} else if req.UserVerification {
+		// Distinct from an invalid param: this tells the platform a
+		// pinUvAuthToken is needed so it goes and gets one via
+		// clientPIN/getPINToken, rather than (as StatusOperationDenied
+		// would suggest) blindly retrying the exact same request.
+		log.Printf("MakeCredential site=%s: uv required, no pinUvAuthParam supplied", req.RP.ID)
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinRequired)
+		return
+	}
+
 	if len(req.ExcludeList) > 0 {
 		existing := s.resident.ByRPID(req.RP.ID)
 		for _, excludeID := range req.ExcludeList {
@@ -104,42 +140,6 @@ func (s *server) handleMakeCredential(parentCtx context.Context, token *fidohid.
 				return
 			}
 		}
-	}
-
-	// The platform signals it wants user verification in one of two ways:
-	// the legacy options.uv boolean (req.UserVerification), or -- what
-	// real CTAP2 platforms (Chrome, Firefox) actually send -- by
-	// including pinUvAuthParam directly, having already gone through
-	// clientPIN/getPINToken, without necessarily also setting options.uv.
-	// Gating this purely on req.UserVerification (as an earlier version
-	// of this code did) meant a platform that only sent pinUvAuthParam
-	// was silently treated as not requiring UV: the pinUvAuthParam was
-	// simply ignored, MakeCredential proceeded as presence-only, and the
-	// resulting authData had UV=0 even though the platform did everything
-	// right and the RP required uv:"required". So: verify pinUvAuthParam
-	// whenever it's present, regardless of options.uv; only treat
-	// options.uv=true with no param as the "go get a token" case.
-	userVerified := false
-	if len(req.PinUvAuthParam) > 0 {
-		if req.PinUvAuthProtocol != 1 {
-			log.Printf("MakeCredential site=%s: unsupported pinUvAuthProtocol %d", req.RP.ID, req.PinUvAuthProtocol)
-			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
-			return
-		}
-		if !s.verifyPinToken(req.ClientDataHash, req.PinUvAuthParam) {
-			log.Printf("MakeCredential site=%s: pinUvAuthParam did not verify", req.RP.ID)
-			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinAuthInvalid)
-			return
-		}
-		userVerified = true
-	} else if req.UserVerification {
-		// Distinct from an invalid param: this tells the platform a
-		// pinUvAuthToken is needed so it goes and gets one via
-		// clientPIN/getPINToken, rather than (as StatusOperationDenied
-		// would suggest) blindly retrying the exact same request.
-		log.Printf("MakeCredential site=%s: uv required, no pinUvAuthParam supplied", req.RP.ID)
-		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinRequired)
-		return
 	}
 
 	var challengeParam, applicationParam [32]byte
@@ -255,6 +255,11 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 
 	log.Printf("got CTAP2 GetAssertion site=%s allowList=%d", req.RPID, len(req.AllowList))
 
+	// Any new GetAssertion invalidates any previous getNextAssertion session.
+	s.getAssertionCursorMu.Lock()
+	s.getAssertionCursor = getAssertionCursor{}
+	s.getAssertionCursorMu.Unlock()
+
 	rpIDHash := sha256.Sum256([]byte(req.RPID))
 
 	var credID []byte
@@ -262,6 +267,7 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 	var userName string
 	var userDisplayName string
 	var numCredentials int
+	var creds []residentstore.Credential
 
 	if len(req.AllowList) > 0 {
 		// Non-discoverable flow: the RP handed us one or more candidate
@@ -284,7 +290,7 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 		}
 	} else {
 		// Discoverable flow: look up resident credentials for this rpId.
-		creds := s.resident.ByRPID(req.RPID)
+		creds = s.resident.ByRPID(req.RPID)
 		if len(creds) == 0 {
 			log.Printf("no resident credentials for rpId=%s", req.RPID)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusNoCredentials)
@@ -292,28 +298,14 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 		}
 
 		// When multiple accounts are registered for the same rpId, return
-		// the first account and initialize cursor for authenticatorGetNextAssertion.
+		// the first account; cursor for getNextAssertion is populated only
+		// after UV and UP checks succeed.
 		cred := creds[0]
 		credID = cred.CredentialID
 		userID = cred.UserID
 		userName = cred.UserName
 		userDisplayName = cred.UserDisplayName
 		numCredentials = len(creds)
-
-		if numCredentials > 1 {
-			s.getAssertionCursorMu.Lock()
-			s.getAssertionCursor = getAssertionCursor{
-				rpID:           req.RPID,
-				clientDataHash: req.ClientDataHash,
-				creds:          creds,
-				credIdx:        1,
-			}
-			s.getAssertionCursorMu.Unlock()
-		} else {
-			s.getAssertionCursorMu.Lock()
-			s.getAssertionCursor = getAssertionCursor{}
-			s.getAssertionCursorMu.Unlock()
-		}
 	}
 
 	// userVerified reflects an actual pinUvAuthParam check against the
@@ -331,7 +323,7 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
 			return
 		}
-		if !s.verifyPinToken(req.ClientDataHash, req.PinUvAuthParam) {
+		if !s.verifyPinToken(req.ClientDataHash, req.PinUvAuthParam, ctap2.PermGetAssertion, req.RPID) {
 			log.Printf("GetAssertion site=%s: pinUvAuthParam did not verify", req.RPID)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinAuthInvalid)
 			return
@@ -341,14 +333,6 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 		log.Printf("GetAssertion site=%s: uv required, no pinUvAuthParam supplied", req.RPID)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinRequired)
 		return
-	}
-
-	// Update cursor's userVerified and userPresence state for subsequent getNextAssertion calls.
-	if numCredentials > 1 {
-		s.getAssertionCursorMu.Lock()
-		s.getAssertionCursor.userVerified = userVerified
-		s.getAssertionCursor.userPresence = req.UserPresence
-		s.getAssertionCursorMu.Unlock()
 	}
 
 	if req.UserPresence {
@@ -386,6 +370,21 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 		}
 	} else {
 		log.Printf("silent GetAssertion (up=false) for site=%s, skipping pinentry", req.RPID)
+	}
+
+	// Only populate getNextAssertion cursor after UV and UP checks succeed.
+	if numCredentials > 1 {
+		s.getAssertionCursorMu.Lock()
+		s.getAssertionCursor = getAssertionCursor{
+			rpID:           req.RPID,
+			clientDataHash: append([]byte(nil), req.ClientDataHash...),
+			userVerified:   userVerified,
+			userPresence:   req.UserPresence,
+			creds:          creds,
+			credIdx:        1,
+			deadline:       time.Now().Add(getAssertionCursorTTL),
+		}
+		s.getAssertionCursorMu.Unlock()
 	}
 
 	// Resident credentials get their own persisted, monotonic per-credential
@@ -438,16 +437,30 @@ func (s *server) handleGetNextAssertion(parentCtx context.Context, token *fidohi
 	s.getAssertionCursorMu.Lock()
 	defer s.getAssertionCursorMu.Unlock()
 
-	if s.getAssertionCursor.credIdx >= len(s.getAssertionCursor.creds) || len(s.getAssertionCursor.creds) == 0 {
-		log.Printf("getNextAssertion: no more credentials")
-		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusNoCredentials)
+	if len(s.getAssertionCursor.creds) == 0 ||
+		s.getAssertionCursor.credIdx >= len(s.getAssertionCursor.creds) ||
+		time.Now().After(s.getAssertionCursor.deadline) {
+		s.getAssertionCursor = getAssertionCursor{}
+		log.Printf("getNextAssertion: no active or non-expired credentials")
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusNotAllowed)
 		return
 	}
 
 	cred := s.getAssertionCursor.creds[s.getAssertionCursor.credIdx]
 	s.getAssertionCursor.credIdx++
-
+	curIdx := s.getAssertionCursor.credIdx
+	total := len(s.getAssertionCursor.creds)
 	rpID := s.getAssertionCursor.rpID
+	clientDataHash := s.getAssertionCursor.clientDataHash
+	userPresence := s.getAssertionCursor.userPresence
+	userVerified := s.getAssertionCursor.userVerified
+
+	if curIdx >= total {
+		s.getAssertionCursor = getAssertionCursor{}
+	} else {
+		s.getAssertionCursor.deadline = time.Now().Add(getAssertionCursorTTL)
+	}
+
 	rpIDHash := sha256.Sum256([]byte(rpID))
 
 	signCount, err := s.resident.IncrementSignCount(rpID, cred.CredentialID)
@@ -456,14 +469,14 @@ func (s *server) handleGetNextAssertion(parentCtx context.Context, token *fidohi
 		signCount = s.signer.Counter()
 	}
 
-	authData, err := ctap2.BuildAuthData(rpID, s.getAssertionCursor.userPresence, s.getAssertionCursor.userVerified, signCount, nil, nil, nil)
+	authData, err := ctap2.BuildAuthData(rpID, userPresence, userVerified, signCount, nil, nil, nil)
 	if err != nil {
 		log.Printf("getNextAssertion BuildAuthData err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
 		return
 	}
 
-	toSign := append(append([]byte{}, authData...), s.getAssertionCursor.clientDataHash...)
+	toSign := append(append([]byte{}, authData...), clientDataHash...)
 	sigHash := sha256.Sum256(toSign)
 
 	sig, err := s.signer.SignASN1(cred.CredentialID, rpIDHash[:], sigHash[:])
@@ -480,7 +493,7 @@ func (s *server) handleGetNextAssertion(parentCtx context.Context, token *fidohi
 		return
 	}
 
-	log.Printf("issued getNextAssertion for site=%s user=%s (%d/%d)", rpID, cred.UserName, s.getAssertionCursor.credIdx, len(s.getAssertionCursor.creds))
+	log.Printf("issued getNextAssertion for site=%s user=%s (%d/%d)", rpID, cred.UserName, curIdx, total)
 	token.WriteCborResponse(parentCtx, evt, resp, ctap2.StatusSuccess)
 }
 
@@ -508,7 +521,7 @@ func (s *server) handleCredentialManagement(parentCtx context.Context, token *fi
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
 			return
 		}
-		if !s.verifyPinToken(req.AuthenticatedMessage, req.PinUvAuthParam) {
+		if !s.verifyPinToken(req.AuthenticatedMessage, req.PinUvAuthParam, ctap2.PermCredentialManagement, "") {
 			log.Printf("credentialManagement subcommand 0x%02x: invalid or missing pinUvAuthParam", req.SubCommand)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinAuthInvalid)
 			return
@@ -578,7 +591,7 @@ func (s *server) handleCredentialManagement(parentCtx context.Context, token *fi
 		s.credMgmtCursor.creds = creds
 		s.credMgmtCursor.credIdx = 1
 		s.credMgmtCursorMu.Unlock()
-		resp, err := ctap2.EncodeEnumerateCredentialResponse(creds[0].CredentialID, creds[0].UserID, creds[0].UserName, len(creds), true)
+		resp, err := ctap2.EncodeEnumerateCredentialResponse(creds[0].CredentialID, creds[0].UserID, creds[0].UserName, creds[0].UserDisplayName, len(creds), true)
 		if err != nil {
 			log.Printf("EncodeEnumerateCredentialResponse err: %s", err)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -596,7 +609,7 @@ func (s *server) handleCredentialManagement(parentCtx context.Context, token *fi
 		cred := s.credMgmtCursor.creds[s.credMgmtCursor.credIdx]
 		s.credMgmtCursor.credIdx++
 		s.credMgmtCursorMu.Unlock()
-		resp, err := ctap2.EncodeEnumerateCredentialResponse(cred.CredentialID, cred.UserID, cred.UserName, 0, false)
+		resp, err := ctap2.EncodeEnumerateCredentialResponse(cred.CredentialID, cred.UserID, cred.UserName, cred.UserDisplayName, 0, false)
 		if err != nil {
 			log.Printf("EncodeEnumerateCredentialResponse err: %s", err)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -793,6 +806,17 @@ func (s *server) handleChangePIN(parentCtx context.Context, token *fidohid.SoftT
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
 		return
 	}
+	if len(pinHash) != 16 {
+		log.Printf("invalid decrypted pinHash length: %d", len(pinHash))
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
+		return
+	}
+
+	if len(pinHash) != 16 {
+		log.Printf("invalid decrypted pinHash length: %d", len(pinHash))
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
+		return
+	}
 
 	match, err := s.pins.Verify(pinHash)
 	if err != nil {
@@ -831,7 +855,7 @@ func (s *server) handleChangePIN(parentCtx context.Context, token *fidohid.SoftT
 	}
 
 	// Any previously issued token is invalidated by a PIN change.
-	s.setPinToken(nil)
+	s.clearPinToken()
 
 	log.Printf("PIN changed")
 	token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusSuccess)
@@ -841,6 +865,23 @@ func (s *server) handleGetPINToken(parentCtx context.Context, token *fidohid.Sof
 	if !s.pins.IsSet() {
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinNotSet)
 		return
+	}
+
+	var permissions int
+	var rpID string
+	if req.SubCommand == ctap2.ClientPINSubGetPinTokenWithPermissions {
+		if req.Permissions == 0 {
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
+			return
+		}
+		if req.Permissions&^ctap2.PermSupportedMask != 0 {
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusUnauthorizedPermission)
+			return
+		}
+		permissions = req.Permissions
+		rpID = req.RpID
+	} else {
+		permissions = ctap2.PermSupportedMask
 	}
 
 	sharedSecret, err := s.keyAgreement.SharedSecret(req.PeerKeyX, req.PeerKeyY)
@@ -859,6 +900,17 @@ func (s *server) handleGetPINToken(parentCtx context.Context, token *fidohid.Sof
 	if err != nil {
 		log.Printf("decrypt pinHashEnc err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
+		return
+	}
+	if len(pinHash) != 16 {
+		log.Printf("invalid decrypted pinHash length: %d", len(pinHash))
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
+		return
+	}
+
+	if len(pinHash) != 16 {
+		log.Printf("invalid decrypted pinHash length: %d", len(pinHash))
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
 		return
 	}
 
@@ -884,7 +936,7 @@ func (s *server) handleGetPINToken(parentCtx context.Context, token *fidohid.Sof
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
 		return
 	}
-	s.setPinToken(pinToken)
+	s.setPinToken(pinToken, permissions, rpID)
 
 	encryptedToken, err := pinprotocol.Encrypt(sharedSecret, pinToken)
 	if err != nil {
@@ -919,6 +971,15 @@ func (s *server) handleGetUvToken(parentCtx context.Context, token *fidohid.Soft
 	if !s.uvcfg.InternalUV() || !s.pins.IsSet() {
 		log.Printf("getUvToken refused: internal UV not enabled")
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusUnsupportedOption)
+		return
+	}
+
+	if req.Permissions == 0 {
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
+		return
+	}
+	if req.Permissions&^ctap2.PermSupportedMask != 0 {
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusUnauthorizedPermission)
 		return
 	}
 
@@ -961,7 +1022,7 @@ func (s *server) handleGetUvToken(parentCtx context.Context, token *fidohid.Soft
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
 		return
 	}
-	s.setPinToken(uvToken)
+	s.setPinToken(uvToken, req.Permissions, req.RpID)
 
 	encryptedToken, err := pinprotocol.Encrypt(sharedSecret, uvToken)
 	if err != nil {
@@ -994,7 +1055,7 @@ func (s *server) decryptNewPIN(token *fidohid.SoftToken, parentCtx context.Conte
 	}
 
 	if len(req.NewPinEnc) == 0 || len(req.PinUvAuthParam) == 0 {
-		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusMissingParameter)
 		return nil, "", false
 	}
 
@@ -1024,13 +1085,26 @@ func trimPINPadding(padded []byte) string {
 }
 
 // verifyPinToken checks pinUvAuthParam against the current pinUvAuthToken
-// for a privileged (token-gated) request, using constant-time comparison
-// on the derived HMAC to avoid a timing oracle.
-func (s *server) verifyPinToken(message, pinUvAuthParam []byte) bool {
+// for a privileged (token-gated) request, enforcing token expiry, permission
+// bitmask, and optional RP ID binding, using constant-time comparison on the
+// derived HMAC to avoid a timing oracle.
+func (s *server) verifyPinToken(message, pinUvAuthParam []byte, requiredPerm int, rpID string) bool {
 	tok := s.getPinToken()
-	if len(tok) == 0 || len(pinUvAuthParam) == 0 {
+	if len(tok.value) == 0 || len(pinUvAuthParam) == 0 {
 		return false
 	}
-	expected := pinprotocol.Authenticate(tok, message)
+	if time.Now().After(tok.expiresAt) {
+		return false
+	}
+	if tok.permissions&requiredPerm == 0 {
+		return false
+	}
+	if tok.rpID != "" && rpID != "" && tok.rpID != rpID {
+		return false
+	}
+	if tok.rpID != "" && (requiredPerm == ctap2.PermMakeCredential || requiredPerm == ctap2.PermGetAssertion) && rpID == "" {
+		return false
+	}
+	expected := pinprotocol.Authenticate(tok.value, message)
 	return subtle.ConstantTimeCompare(expected, pinUvAuthParam) == 1
 }
