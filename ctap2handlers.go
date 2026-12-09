@@ -163,11 +163,15 @@ func (s *server) handleMakeCredential(parentCtx context.Context, token *fidohid.
 		return
 	}
 
+	stopKA := token.StartKeepAlive(parentCtx, evt, fidohid.KeepAliveUPNeeded)
+	defer stopKA()
+
 	ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 	defer cancel()
 
 	select {
 	case result := <-pinResultCh:
+		stopKA()
 		if !result.OK {
 			if result.Error != nil {
 				log.Printf("got pinentry result err: %s", result.Error)
@@ -177,6 +181,7 @@ func (s *server) handleMakeCredential(parentCtx context.Context, token *fidohid.
 		}
 		log.Printf("pinentry confirmed for MakeCredential site=%s", req.RP.ID)
 	case <-ctx.Done():
+		stopKA()
 		if parentCtx.Err() != nil {
 			log.Printf("MakeCredential canceled by platform for site=%s", req.RP.ID)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusKeepAliveCancel)
@@ -408,11 +413,15 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 			return
 		}
 
+		stopKA := token.StartKeepAlive(parentCtx, evt, fidohid.KeepAliveUPNeeded)
+		defer stopKA()
+
 		ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 		defer cancel()
 
 		select {
 		case result := <-pinResultCh:
+			stopKA()
 			if !result.OK {
 				if result.Error != nil {
 					log.Printf("got pinentry result err: %s", result.Error)
@@ -421,6 +430,7 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 				return
 			}
 		case <-ctx.Done():
+			stopKA()
 			if parentCtx.Err() != nil {
 				log.Printf("GetAssertion canceled by platform for site=%s", req.RPID)
 				token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusKeepAliveCancel)
@@ -1102,7 +1112,9 @@ func (s *server) handleGetUvToken(parentCtx context.Context, token *fidohid.Soft
 
 	// Built-in user verification (our own system prompt). This blocks on the
 	// user; parentCtx cancellation (CTAPHID_CANCEL) aborts it.
+	stopKA := token.StartKeepAlive(parentCtx, evt, fidohid.KeepAliveUPNeeded)
 	outcome, err := s.uvVerifier.Verify(parentCtx, req.RpID)
+	stopKA()
 	if err != nil {
 		log.Printf("getUvToken: uv method %q error: %s", s.uvVerifier.Name(), err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -1236,16 +1248,21 @@ func (s *server) handleReset(parentCtx context.Context, token *fidohid.SoftToken
 		return
 	}
 
+	stopKA := token.StartKeepAlive(parentCtx, evt, fidohid.KeepAliveUPNeeded)
+	defer stopKA()
+
 	ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 	defer cancel()
 
 	select {
 	case result := <-pinResultCh:
+		stopKA()
 		if !result.OK {
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOperationDenied)
 			return
 		}
 	case <-ctx.Done():
+		stopKA()
 		if parentCtx.Err() != nil {
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusKeepAliveCancel)
 			return

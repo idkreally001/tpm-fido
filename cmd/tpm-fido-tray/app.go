@@ -53,6 +53,8 @@ type app struct {
 	creds            []credentialInfo
 	selectedCred     string // base64 credential_id
 	selectedCredInfo *credentialInfo
+	lastStatus       daemonStatus
+	hasLastStatus    bool
 
 	// suppressHelloSignal is set while programmatically syncing helloSwitch
 	// so refresh-driven SetActive doesn't re-fire onHelloSwitchToggled and
@@ -222,6 +224,17 @@ func (a *app) refresh() error {
 	return a.refreshRPs()
 }
 
+func (a *app) pollRefresh() {
+	prev := a.lastStatus
+	hadPrev := a.hasLastStatus
+	if err := a.refreshStatusOnly(); err != nil {
+		return
+	}
+	if !hadPrev || a.lastStatus != prev {
+		_ = a.refreshRPs()
+	}
+}
+
 func (a *app) refreshStatusOnly() error {
 	resp, err := call(methodStatus, nil)
 	if err != nil {
@@ -237,6 +250,8 @@ func (a *app) refreshStatusOnly() error {
 	if err := json.Unmarshal(resp.Result, &st); err != nil {
 		return err
 	}
+	a.lastStatus = st
+	a.hasLastStatus = true
 
 	locked := st.PINSet && st.PINRetriesLeft <= 0
 	pinStateShort := "Not set"
@@ -309,6 +324,7 @@ func (a *app) refreshRPs() error {
 }
 
 func (a *app) renderRPList() {
+	prevSelected := a.selectedRPID
 	query := ""
 	if a.searchEntry != nil {
 		q, _ := a.searchEntry.GetText()
@@ -323,7 +339,11 @@ func (a *app) renderRPList() {
 	}
 
 	clearListBox(a.rpList)
-	for _, rpID := range a.filteredRPs {
+	reselectIdx := -1
+	for i, rpID := range a.filteredRPs {
+		if rpID == prevSelected {
+			reselectIdx = i
+		}
 		row, _ := gtk.LabelNew(rpID)
 		row.SetHAlign(gtk.ALIGN_START)
 		row.SetMarginStart(6)
@@ -331,6 +351,13 @@ func (a *app) renderRPList() {
 		a.rpList.Add(row)
 	}
 	a.rpList.ShowAll()
+
+	if reselectIdx >= 0 {
+		if row := a.rpList.GetRowAtIndex(reselectIdx); row != nil {
+			a.rpList.SelectRow(row)
+			return
+		}
+	}
 
 	clearListBox(a.credList)
 	a.creds = nil

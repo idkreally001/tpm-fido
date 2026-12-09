@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/psanford/tpm-fido/fidoauth"
 	"github.com/psanford/uhid"
@@ -52,6 +53,8 @@ type SoftToken struct {
 	// goroutine and read/deleted from request-handling goroutines.
 	cancelMu  sync.Mutex
 	cancelFns map[uint32]context.CancelFunc
+
+	writeMu sync.Mutex
 }
 
 type AuthEvent struct {
@@ -134,7 +137,7 @@ func (t *SoftToken) Run(ctx context.Context) {
 
 			resp := newInitResponse(chanID, nonce)
 
-			err := writeRespose(t.device, reqChanID, CmdInit, resp.Marshal(), 0)
+			err := t.writeFrames(reqChanID, CmdInit, resp.Marshal(), 0)
 			if err != nil {
 				log.Printf("Write Init resp err: %s", err)
 				continue
@@ -178,7 +181,7 @@ func (t *SoftToken) Run(ctx context.Context) {
 			t.cancelRequest(reqChanID)
 		default:
 			log.Printf("unsuppoted cmd: %s %d", cmd, cmd)
-			writeRespose(t.device, reqChanID, cmd, nil, swInsNotSupported)
+			t.writeFrames(reqChanID, cmd, nil, swInsNotSupported)
 		}
 	}
 }
@@ -538,9 +541,53 @@ func (resp *initResponse) Marshal() []byte {
 	return buf.Bytes()
 }
 
+const (
+	KeepAliveProcessing byte = 0x01
+	KeepAliveUPNeeded   byte = 0x02
+)
+
+func (t *SoftToken) writeFrames(chanID uint32, cmd CmdType, data []byte, status uint16) error {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	return writeRespose(t.device, chanID, cmd, data, status)
+}
+
+// StartKeepAlive sends CTAPHID_KEEPALIVE (0x3B) packets every 100ms while a
+// handler is blocked waiting on user verification or presence, preventing the
+// browser's HID inactivity timeout from aborting the transaction.
+func (t *SoftToken) StartKeepAlive(ctx context.Context, evt AuthEvent, status byte) func() {
+	stopCh := make(chan struct{})
+	done := make(chan struct{})
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			close(stopCh)
+			<-done
+		})
+	}
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_ = t.writeFrames(evt.chanID, CmdKeepAlive, []byte{status}, 0)
+			}
+		}
+	}()
+
+	return stop
+}
+
 func (t *SoftToken) WriteResponse(ctx context.Context, evt AuthEvent, data []byte, status uint16) error {
 	t.clearRequest(evt.chanID)
-	return writeRespose(t.device, evt.chanID, evt.cmd, data, status)
+	return t.writeFrames(evt.chanID, evt.cmd, data, status)
 }
 
 // WriteCborResponse writes a CTAP2 response: a single status byte
@@ -550,7 +597,7 @@ func (t *SoftToken) WriteCborResponse(ctx context.Context, evt AuthEvent, cborBo
 	t.clearRequest(evt.chanID)
 	data := append([]byte{ctap2Status}, cborBody...)
 	log.Printf("WriteCborResponse cmd=%s chanID=%d status=0x%02x len=%d", evt.cmd, evt.chanID, ctap2Status, len(data))
-	return writeRespose(t.device, evt.chanID, evt.cmd, data, 0)
+	return t.writeFrames(evt.chanID, evt.cmd, data, 0)
 }
 
 func writeRespose(d *uhid.Device, chanID uint32, cmd CmdType, data []byte, status uint16) error {

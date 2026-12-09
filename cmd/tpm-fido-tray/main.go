@@ -137,6 +137,13 @@ func runGTK(openItem, quitItem, statusItem *systray.MenuItem) {
 		})
 	}()
 
+	glib.TimeoutAdd(2000, func() bool {
+		if win.IsVisible() {
+			app.pollRefresh()
+		}
+		return true
+	})
+
 	go func() {
 		for {
 			select {
