@@ -13,6 +13,7 @@ import (
 	"log"
 
 	"github.com/getlantern/systray"
+	"github.com/gotk3/gotk3/gdk"
 	"github.com/gotk3/gotk3/glib"
 	"github.com/gotk3/gotk3/gtk"
 	"github.com/psanford/tpm-fido/ctlsocket"
@@ -30,6 +31,10 @@ func onTrayReady() {
 	systray.SetTitle("tpm-fido")
 	systray.SetTooltip("tpm-fido: manage PIN and credentials")
 
+	statusItem := systray.AddMenuItem("Status: connecting...", "")
+	statusItem.Disable()
+	systray.AddSeparator()
+
 	openItem := systray.AddMenuItem("Open tpm-fido Manager", "View PIN status, Windows Hello mode, and credentials")
 	systray.AddSeparator()
 	quitItem := systray.AddMenuItem("Quit", "Quit tpm-fido-tray")
@@ -41,20 +46,78 @@ func onTrayReady() {
 	// self-consistent about which thread it runs its own loop on. Doing
 	// GTK setup lazily here (rather than in main) keeps the tray icon
 	// responsive even before the window is ever opened.
-	go runGTK(openItem, quitItem)
+	go runGTK(openItem, quitItem, statusItem)
 }
 
 func onTrayExit() {}
 
-func runGTK(openItem, quitItem *systray.MenuItem) {
+func loadCSS() {
+	provider, err := gtk.CssProviderNew()
+	if err != nil {
+		return
+	}
+	css := `
+.card {
+	background-color: alpha(@theme_fg_color, 0.04);
+	border: 1px solid alpha(@theme_fg_color, 0.12);
+	border-radius: 8px;
+	padding: 12px;
+}
+.section-title {
+	font-weight: bold;
+	font-size: 0.95em;
+	color: alpha(@theme_fg_color, 0.75);
+}
+.dim-label {
+	font-size: 0.88em;
+	color: alpha(@theme_fg_color, 0.65);
+}
+.badge-ok, .badge-warn, .badge-danger {
+	border-radius: 10px;
+	padding: 2px 8px;
+	font-size: 0.82em;
+	font-weight: bold;
+}
+.badge-ok {
+	background-color: alpha(#2ec27e, 0.18);
+	color: #26a269;
+}
+.badge-warn {
+	background-color: alpha(#e5a50a, 0.20);
+	color: #c68600;
+}
+.badge-danger {
+	background-color: alpha(#e01b24, 0.18);
+	color: #c01c28;
+}
+.cred-row {
+	padding: 6px 8px;
+}
+list row {
+	padding: 4px 6px;
+}
+`
+	if err := provider.LoadFromData(css); err != nil {
+		log.Printf("load CSS err: %s", err)
+		return
+	}
+	screen, err := gdk.ScreenGetDefault()
+	if err != nil {
+		return
+	}
+	gtk.AddProviderForScreen(screen, provider, uint(gtk.STYLE_PROVIDER_PRIORITY_APPLICATION))
+}
+
+func runGTK(openItem, quitItem, statusItem *systray.MenuItem) {
 	gtk.Init(nil)
+	loadCSS()
 
 	win, err := gtk.WindowNew(gtk.WINDOW_TOPLEVEL)
 	if err != nil {
 		log.Fatalf("create window: %s", err)
 	}
 	win.SetTitle("tpm-fido")
-	win.SetDefaultSize(480, 420)
+	win.SetDefaultSize(580, 480)
 	// Closing the window (the 'x' button) hides it rather than exiting
 	// the process -- the tray icon and daemon connection stay alive, same
 	// as any other tray-managed app. Quit is only reachable via the tray
@@ -64,8 +127,15 @@ func runGTK(openItem, quitItem *systray.MenuItem) {
 		return true
 	})
 
-	app := newApp(win)
+	app := newApp(win, statusItem)
+	win.SetTitlebar(app.headerBar)
 	win.Add(app.root)
+
+	go func() {
+		glib.IdleAdd(func() {
+			app.refreshStatusOnly()
+		})
+	}()
 
 	go func() {
 		for {

@@ -36,7 +36,19 @@ const (
 	// Internal-UV ("Hello mode") toggle.
 	MethodGetInternalUV = "GetInternalUV"
 	MethodSetInternalUV = "SetInternalUV"
+
+	MethodStatus       = "Status"
+	MethodFactoryReset = "FactoryReset"
 )
+
+type StatusResult struct {
+	Backend         string `json:"backend"`
+	UVMethod        string `json:"uv_method"`
+	InternalUV      bool   `json:"internal_uv"`
+	PINSet          bool   `json:"pin_set"`
+	PINRetriesLeft  int    `json:"pin_retries_left"`
+	CredentialCount int    `json:"credential_count"`
+}
 
 type internalUVResult struct {
 	Enabled bool `json:"enabled"`
@@ -189,6 +201,35 @@ func (s *server) handleCtlRequest(method string, params json.RawMessage) (interf
 		}
 		return internalUVResult{Enabled: p.Enabled}, nil
 
+	case MethodStatus:
+		return StatusResult{
+			Backend:         *backend,
+			UVMethod:        s.uvVerifier.Name(),
+			InternalUV:      s.uvcfg.InternalUV(),
+			PINSet:          s.pins.IsSet(),
+			PINRetriesLeft:  s.pins.RetriesLeft(),
+			CredentialCount: s.resident.Count(),
+		}, nil
+
+	case MethodFactoryReset:
+		if err := s.signer.Reset(); err != nil {
+			return nil, err
+		}
+		if err := s.resident.Clear(); err != nil {
+			return nil, err
+		}
+		if err := s.pins.Clear(); err != nil {
+			return nil, err
+		}
+		s.clearPinToken()
+		s.getAssertionCursorMu.Lock()
+		s.getAssertionCursor = getAssertionCursor{}
+		s.getAssertionCursorMu.Unlock()
+		s.credMgmtCursorMu.Lock()
+		s.credMgmtCursor = credMgmtCursor{}
+		s.credMgmtCursorMu.Unlock()
+		return struct{}{}, nil
+
 	default:
 		return nil, fmt.Errorf("unknown method: %s", method)
 	}
@@ -200,6 +241,9 @@ func (s *server) handleCtlRequest(method string, params json.RawMessage) (interf
 func validatePIN(pin string) error {
 	if len([]rune(pin)) < 4 {
 		return fmt.Errorf("PIN must be at least 4 characters")
+	}
+	if len(pin) > 63 {
+		return fmt.Errorf("PIN must be at most 63 bytes")
 	}
 	return nil
 }
