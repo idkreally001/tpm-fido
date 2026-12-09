@@ -233,7 +233,11 @@ func (s *server) handleMakeCredential(parentCtx context.Context, token *fidohid.
 			extOut["credProtect"] = req.CredProtect
 		}
 	}
-	authData, err := ctap2.BuildAuthDataWithExtensions(req.RP.ID, true, userVerified, s.signer.Counter(), credID, pubKeyX, pubKeyY, extOut)
+	var initialSignCount uint32
+	if !req.ResidentKey {
+		initialSignCount = s.signer.Counter()
+	}
+	authData, err := ctap2.BuildAuthDataWithExtensions(req.RP.ID, true, userVerified, initialSignCount, credID, pubKeyX, pubKeyY, extOut)
 	if err != nil {
 		log.Printf("BuildAuthData err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -325,6 +329,7 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 	var userDisplayName string
 	var numCredentials int
 	var creds []residentstore.Credential
+	var isResident bool
 
 	if len(req.AllowList) > 0 {
 		// Non-discoverable flow: the RP handed us one or more candidate
@@ -339,11 +344,13 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 		}
 		dummySig := sha256.Sum256([]byte("meticulously-Bacardi"))
 		for _, cand := range req.AllowList {
-			if cp, ok := residentByID[string(cand)]; ok && !isAllowedByCredProtect(cp, true, userVerified) {
+			cp, residentMatch := residentByID[string(cand)]
+			if residentMatch && !isAllowedByCredProtect(cp, true, userVerified) {
 				continue
 			}
 			if _, err := s.signer.SignASN1(cand, rpIDHash[:], dummySig[:]); err == nil {
 				credID = cand
+				isResident = residentMatch
 				break
 			}
 		}
@@ -370,6 +377,7 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 		userName = cred.UserName
 		userDisplayName = cred.UserDisplayName
 		numCredentials = len(creds)
+		isResident = true
 	}
 
 	var hmacSharedSecret, hmacSalt1, hmacSalt2 []byte
@@ -481,7 +489,7 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 	// back to the device-wide wall-clock counter, since we have no record
 	// of them to track a counter against.
 	var signCount uint32
-	if len(userID) > 0 {
+	if isResident {
 		signCount, err = s.resident.IncrementSignCount(req.RPID, credID)
 		if err != nil {
 			log.Printf("increment sign count err: %s", err)
