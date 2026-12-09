@@ -96,7 +96,7 @@ func NewWithEpochPath(devicePath, epochPath string) (*TPM, error) {
 }
 
 func (t *TPM) initTagKeyLocked(rw io.ReadWriter) error {
-	primaryHandle, _, err := tpm2.CreatePrimary(rw, tpm2.HandleOwner, tpm2.PCRSelection{}, "", "", hmacPrimaryKeyTmpl(t.epoch))
+	primaryHandle, _, _, _, _, _, err := tpm2.CreatePrimaryEx(rw, tpm2.HandleOwner, tpm2.PCRSelection{}, "", "", hmacPrimaryKeyTmpl(t.epoch))
 	if err != nil {
 		return fmt.Errorf("CreatePrimary tag key err: %w", err)
 	}
@@ -430,7 +430,7 @@ func (t *TPM) HMACSecret(keyHandle, applicationParam []byte, userVerified bool, 
 	}
 	defer rw.Close()
 
-	primaryHandle, _, err := tpm2.CreatePrimary(rw, tpm2.HandleOwner, tpm2.PCRSelection{}, "", "", hmacPrimaryKeyTmpl(t.epoch))
+	primaryHandle, _, _, _, _, _, err := tpm2.CreatePrimaryEx(rw, tpm2.HandleOwner, tpm2.PCRSelection{}, "", "", hmacPrimaryKeyTmpl(t.epoch))
 	if err != nil {
 		return nil, fmt.Errorf("CreatePrimary hmac key err: %w", err)
 	}
@@ -502,7 +502,7 @@ func (t *TPM) StorageKey() ([]byte, error) {
 	}
 	defer rw.Close()
 
-	primaryHandle, _, err := tpm2.CreatePrimary(rw, tpm2.HandleOwner, tpm2.PCRSelection{}, "", "", hmacPrimaryKeyTmpl(nil))
+	primaryHandle, _, _, _, _, _, err := tpm2.CreatePrimaryEx(rw, tpm2.HandleOwner, tpm2.PCRSelection{}, "", "", hmacPrimaryKeyTmpl(nil))
 	if err != nil {
 		return nil, fmt.Errorf("CreatePrimary storage key err: %w", err)
 	}
