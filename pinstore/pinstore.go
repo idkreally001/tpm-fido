@@ -18,6 +18,7 @@ const maxRetries = 8
 
 type state struct {
 	PINHash     []byte `json:"pin_hash,omitempty"`
+	PINLen      int    `json:"pin_len,omitempty"`
 	RetriesLeft int    `json:"retries_left"`
 }
 
@@ -119,11 +120,39 @@ func (s *Store) RetriesLeft() int {
 // SetPIN stores a new PIN hash unconditionally (used by the setPIN
 // subcommand, which requires no prior PIN) and resets the retry counter.
 func (s *Store) SetPIN(hash []byte) error {
+	return s.SetPINWithLen(hash, 0)
+}
+
+// SetPINWithLen stores a new PIN hash along with its rune length (for
+// auto-submit in the native Hello prompt) and resets the retry counter.
+func (s *Store) SetPINWithLen(hash []byte, pinLen int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	s.s.PINHash = append([]byte(nil), hash...)
+	s.s.PINLen = pinLen
 	s.s.RetriesLeft = maxRetries
+	return s.persistLocked()
+}
+
+// PINLength returns the stored PIN rune length, or 0 if unknown.
+func (s *Store) PINLength() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.s.PINLen
+}
+
+// RecordPINLength persists pinLen if it was previously unknown (0).
+func (s *Store) RecordPINLength(pinLen int) error {
+	if pinLen <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.s.PINLen != 0 {
+		return nil
+	}
+	s.s.PINLen = pinLen
 	return s.persistLocked()
 }
 
@@ -132,6 +161,7 @@ func (s *Store) Clear() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.s.PINHash = nil
+	s.s.PINLen = 0
 	s.s.RetriesLeft = maxRetries
 	return s.persistLocked()
 }

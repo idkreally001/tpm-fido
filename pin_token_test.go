@@ -15,43 +15,46 @@ func TestVerifyPinTokenScopingAndExpiry(t *testing.T) {
 	mac := pinprotocol.Authenticate(tok, msg)
 
 	// Legacy token: all supported permissions, no RP ID restriction.
-	s.setPinToken(tok, pinprotocol.ProtocolOne, ctap2.PermSupportedMask, "")
-	if !s.verifyPinToken(pinprotocol.ProtocolOne, msg, mac, ctap2.PermMakeCredential, "example.com") {
+	s.setPinToken(tok, pinprotocol.ProtocolOne, ctap2.PermSupportedMask, "", false)
+	if ok, _ := s.verifyPinToken(pinprotocol.ProtocolOne, msg, mac, ctap2.PermMakeCredential, "example.com"); !ok {
 		t.Fatal("expected legacy token to allow PermMakeCredential")
 	}
-	if !s.verifyPinToken(pinprotocol.ProtocolOne, msg, mac, ctap2.PermGetAssertion, "other.com") {
+	if ok, _ := s.verifyPinToken(pinprotocol.ProtocolOne, msg, mac, ctap2.PermGetAssertion, "other.com"); !ok {
 		t.Fatal("expected legacy token to allow PermGetAssertion")
 	}
-	if !s.verifyPinToken(pinprotocol.ProtocolOne, msg, mac, ctap2.PermCredentialManagement, "") {
+	if ok, _ := s.verifyPinToken(pinprotocol.ProtocolOne, msg, mac, ctap2.PermCredentialManagement, ""); !ok {
 		t.Fatal("expected legacy token to allow PermCredentialManagement")
 	}
 
 	// Permission-scoped + RP-bound token.
-	s.setPinToken(tok, pinprotocol.ProtocolOne, ctap2.PermGetAssertion, "example.com")
-	if !s.verifyPinToken(pinprotocol.ProtocolOne, msg, mac, ctap2.PermGetAssertion, "example.com") {
-		t.Fatal("expected matching permission and rpID to verify")
+	s.setPinToken(tok, pinprotocol.ProtocolOne, ctap2.PermGetAssertion, "example.com", false)
+	if ok, up := s.verifyPinToken(pinprotocol.ProtocolOne, msg, mac, ctap2.PermGetAssertion, "example.com"); !ok || up {
+		t.Fatalf("expected matching permission/rpID with up=false, got ok=%v up=%v", ok, up)
 	}
-	if s.verifyPinToken(pinprotocol.ProtocolOne, msg, mac, ctap2.PermMakeCredential, "example.com") {
+	if ok, _ := s.verifyPinToken(pinprotocol.ProtocolOne, msg, mac, ctap2.PermMakeCredential, "example.com"); ok {
 		t.Fatal("expected disallowed permission to fail")
 	}
-	if s.verifyPinToken(pinprotocol.ProtocolOne, msg, mac, ctap2.PermGetAssertion, "evil.com") {
+	if ok, _ := s.verifyPinToken(pinprotocol.ProtocolOne, msg, mac, ctap2.PermGetAssertion, "evil.com"); ok {
 		t.Fatal("expected mismatched rpID to fail")
 	}
-	if s.verifyPinToken(pinprotocol.ProtocolTwo, msg, mac, ctap2.PermGetAssertion, "example.com") {
+	if ok, _ := s.verifyPinToken(pinprotocol.ProtocolTwo, msg, mac, ctap2.PermGetAssertion, "example.com"); ok {
 		t.Fatal("expected cross-protocol verification to fail")
 	}
 
-	// Protocol Two token (32-byte HMAC).
+	// Internal UV token satisfies UP once.
+	s.setPinToken(tok, pinprotocol.ProtocolTwo, ctap2.PermMakeCredential, "example.com", true)
 	mac2 := pinprotocol.AuthenticateForProtocol(pinprotocol.ProtocolTwo, tok, msg)
-	s.setPinToken(tok, pinprotocol.ProtocolTwo, ctap2.PermGetAssertion, "example.com")
-	if !s.verifyPinToken(pinprotocol.ProtocolTwo, msg, mac2, ctap2.PermGetAssertion, "example.com") {
-		t.Fatal("expected Protocol 2 token to verify")
+	if ok, up := s.verifyPinToken(pinprotocol.ProtocolTwo, msg, mac2, ctap2.PermMakeCredential, "example.com"); !ok || !up {
+		t.Fatalf("expected first internal UV use to satisfy UP, got ok=%v up=%v", ok, up)
+	}
+	if ok, up := s.verifyPinToken(pinprotocol.ProtocolTwo, msg, mac2, ctap2.PermMakeCredential, "example.com"); !ok || up {
+		t.Fatalf("expected second internal UV use not to re-satisfy UP, got ok=%v up=%v", ok, up)
 	}
 
 	// Invalid HMAC.
 	badMac := append([]byte(nil), mac...)
 	badMac[0] ^= 0xff
-	if s.verifyPinToken(pinprotocol.ProtocolOne, msg, badMac, ctap2.PermGetAssertion, "example.com") {
+	if ok, _ := s.verifyPinToken(pinprotocol.ProtocolOne, msg, badMac, ctap2.PermGetAssertion, "example.com"); ok {
 		t.Fatal("expected invalid HMAC to fail")
 	}
 
@@ -59,14 +62,14 @@ func TestVerifyPinTokenScopingAndExpiry(t *testing.T) {
 	s.pinTokenMu.Lock()
 	s.pinToken.expiresAt = time.Now().Add(-time.Second)
 	s.pinTokenMu.Unlock()
-	if s.verifyPinToken(pinprotocol.ProtocolTwo, msg, mac2, ctap2.PermGetAssertion, "example.com") {
+	if ok, _ := s.verifyPinToken(pinprotocol.ProtocolTwo, msg, mac2, ctap2.PermMakeCredential, "example.com"); ok {
 		t.Fatal("expected expired token to fail")
 	}
 
 	// Cleared token.
-	s.setPinToken(tok, pinprotocol.ProtocolOne, ctap2.PermSupportedMask, "")
+	s.setPinToken(tok, pinprotocol.ProtocolOne, ctap2.PermSupportedMask, "", false)
 	s.clearPinToken()
-	if s.verifyPinToken(pinprotocol.ProtocolOne, msg, mac, ctap2.PermGetAssertion, "example.com") {
+	if ok, _ := s.verifyPinToken(pinprotocol.ProtocolOne, msg, mac, ctap2.PermGetAssertion, "example.com"); ok {
 		t.Fatal("expected cleared token to fail")
 	}
 }

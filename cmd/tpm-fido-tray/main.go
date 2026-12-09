@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
 
 	"github.com/getlantern/systray"
 	"github.com/gotk3/gotk3/gdk"
@@ -23,6 +24,10 @@ import (
 var iconPNG []byte
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--prompt-pin" {
+		runPINPrompt(os.Args[2:])
+		return
+	}
 	systray.Run(onTrayReady, onTrayExit)
 }
 

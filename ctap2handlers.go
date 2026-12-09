@@ -105,18 +105,21 @@ func (s *server) handleMakeCredential(parentCtx context.Context, token *fidohid.
 	// whenever it's present, regardless of options.uv; only treat
 	// options.uv=true with no param as the "go get a token" case.
 	userVerified := false
+	upSatisfied := false
 	if len(req.PinUvAuthParam) > 0 {
 		if !isSupportedPinProtocol(req.PinUvAuthProtocol) {
 			log.Printf("MakeCredential site=%s: unsupported pinUvAuthProtocol %d", req.RP.ID, req.PinUvAuthProtocol)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
 			return
 		}
-		if !s.verifyPinToken(req.PinUvAuthProtocol, req.ClientDataHash, req.PinUvAuthParam, ctap2.PermMakeCredential, req.RP.ID) {
+		ok, up := s.verifyPinToken(req.PinUvAuthProtocol, req.ClientDataHash, req.PinUvAuthParam, ctap2.PermMakeCredential, req.RP.ID)
+		if !ok {
 			log.Printf("MakeCredential site=%s: pinUvAuthParam did not verify", req.RP.ID)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinAuthInvalid)
 			return
 		}
 		userVerified = true
+		upSatisfied = up
 	} else if req.UserVerification {
 		// Distinct from an invalid param: this tells the platform a
 		// pinUvAuthToken is needed so it goes and gets one via
@@ -151,46 +154,52 @@ func (s *server) handleMakeCredential(parentCtx context.Context, token *fidohid.
 		}
 	}
 
-	var challengeParam, applicationParam [32]byte
-	copy(challengeParam[:], req.ClientDataHash)
-	rpIDHash := sha256.Sum256([]byte(req.RP.ID))
-	copy(applicationParam[:], rpIDHash[:])
+	if upSatisfied {
+		log.Printf("MakeCredential site=%s: user presence satisfied by internal UV", req.RP.ID)
+	} else {
+		var challengeParam, applicationParam [32]byte
+		copy(challengeParam[:], req.ClientDataHash)
+		rpIDHash := sha256.Sum256([]byte(req.RP.ID))
+		copy(applicationParam[:], rpIDHash[:])
 
-	pinResultCh, err := s.pe.ConfirmPresence(parentCtx, "FIDO Confirm Register", challengeParam, applicationParam)
-	if err != nil {
-		log.Printf("pinentry err: %s", err)
-		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOperationDenied)
-		return
-	}
-
-	stopKA := token.StartKeepAlive(parentCtx, evt, fidohid.KeepAliveUPNeeded)
-	defer stopKA()
-
-	ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
-	defer cancel()
-
-	select {
-	case result := <-pinResultCh:
-		stopKA()
-		if !result.OK {
-			if result.Error != nil {
-				log.Printf("got pinentry result err: %s", result.Error)
-			}
+		pinResultCh, err := s.pe.ConfirmPresence(parentCtx, "FIDO Confirm Register", challengeParam, applicationParam)
+		if err != nil {
+			log.Printf("pinentry err: %s", err)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOperationDenied)
 			return
 		}
-		log.Printf("pinentry confirmed for MakeCredential site=%s", req.RP.ID)
-	case <-ctx.Done():
-		stopKA()
-		if parentCtx.Err() != nil {
-			log.Printf("MakeCredential canceled by platform for site=%s", req.RP.ID)
-			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusKeepAliveCancel)
+
+		stopKA := token.StartKeepAlive(parentCtx, evt, fidohid.KeepAliveUPNeeded)
+		defer stopKA()
+
+		ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
+		defer cancel()
+
+		select {
+		case result := <-pinResultCh:
+			stopKA()
+			if !result.OK {
+				if result.Error != nil {
+					log.Printf("got pinentry result err: %s", result.Error)
+				}
+				token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOperationDenied)
+				return
+			}
+			log.Printf("pinentry confirmed for MakeCredential site=%s", req.RP.ID)
+		case <-ctx.Done():
+			stopKA()
+			if parentCtx.Err() != nil {
+				log.Printf("MakeCredential canceled by platform for site=%s", req.RP.ID)
+				token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusKeepAliveCancel)
+				return
+			}
+			log.Printf("pinentry timed out (30s) for MakeCredential site=%s", req.RP.ID)
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOperationDenied)
 			return
 		}
-		log.Printf("pinentry timed out (30s) for MakeCredential site=%s", req.RP.ID)
-		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOperationDenied)
-		return
 	}
+
+	rpIDHash := sha256.Sum256([]byte(req.RP.ID))
 
 	keyHandle, x, y, err := s.signer.RegisterKey(rpIDHash[:])
 	if err != nil {
@@ -287,18 +296,21 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 
 	// Verify UV before credential lookup so credProtect filtering can use userVerified.
 	userVerified := false
+	upSatisfied := false
 	if len(req.PinUvAuthParam) > 0 {
 		if !isSupportedPinProtocol(req.PinUvAuthProtocol) {
 			log.Printf("GetAssertion site=%s: unsupported pinUvAuthProtocol %d", req.RPID, req.PinUvAuthProtocol)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
 			return
 		}
-		if !s.verifyPinToken(req.PinUvAuthProtocol, req.ClientDataHash, req.PinUvAuthParam, ctap2.PermGetAssertion, req.RPID) {
+		ok, up := s.verifyPinToken(req.PinUvAuthProtocol, req.ClientDataHash, req.PinUvAuthParam, ctap2.PermGetAssertion, req.RPID)
+		if !ok {
 			log.Printf("GetAssertion site=%s: pinUvAuthParam did not verify", req.RPID)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinAuthInvalid)
 			return
 		}
 		userVerified = true
+		upSatisfied = up
 	} else if req.UserVerification {
 		log.Printf("GetAssertion site=%s: uv required, no pinUvAuthParam supplied", req.RPID)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinRequired)
@@ -401,7 +413,7 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 		}
 	}
 
-	if req.UserPresence {
+	if req.UserPresence && !upSatisfied {
 		var challengeParam, applicationParam [32]byte
 		copy(challengeParam[:], req.ClientDataHash)
 		copy(applicationParam[:], rpIDHash[:])
@@ -634,7 +646,8 @@ func (s *server) handleCredentialManagement(parentCtx context.Context, token *fi
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
 			return
 		}
-		if !s.verifyPinToken(req.PinUvAuthProtocol, req.AuthenticatedMessage, req.PinUvAuthParam, ctap2.PermCredentialManagement, "") {
+		ok, _ := s.verifyPinToken(req.PinUvAuthProtocol, req.AuthenticatedMessage, req.PinUvAuthParam, ctap2.PermCredentialManagement, "")
+		if !ok {
 			log.Printf("credentialManagement subcommand 0x%02x: invalid or missing pinUvAuthParam", req.SubCommand)
 			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinAuthInvalid)
 			return
@@ -885,7 +898,7 @@ func (s *server) handleSetPIN(parentCtx context.Context, token *fidohid.SoftToke
 		return
 	}
 
-	if err := s.pins.SetPIN(pinprotocol.HashPIN(newPin)); err != nil {
+	if err := s.pins.SetPINWithLen(pinprotocol.HashPIN(newPin), len([]rune(newPin))); err != nil {
 		log.Printf("SetPIN err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
 		return
@@ -968,7 +981,7 @@ func (s *server) handleChangePIN(parentCtx context.Context, token *fidohid.SoftT
 		return
 	}
 
-	if err := s.pins.SetPIN(pinprotocol.HashPIN(newPin)); err != nil {
+	if err := s.pins.SetPINWithLen(pinprotocol.HashPIN(newPin), len([]rune(newPin))); err != nil {
 		log.Printf("SetPIN err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
 		return
@@ -1056,7 +1069,7 @@ func (s *server) handleGetPINToken(parentCtx context.Context, token *fidohid.Sof
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
 		return
 	}
-	s.setPinToken(pinToken, req.PinUvAuthProtocol, permissions, rpID)
+	s.setPinToken(pinToken, req.PinUvAuthProtocol, permissions, rpID, false)
 
 	encryptedToken, err := pinprotocol.EncryptForProtocol(req.PinUvAuthProtocol, sharedSecret, pinToken)
 	if err != nil {
@@ -1144,7 +1157,7 @@ func (s *server) handleGetUvToken(parentCtx context.Context, token *fidohid.Soft
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
 		return
 	}
-	s.setPinToken(uvToken, req.PinUvAuthProtocol, req.Permissions, req.RpID)
+	s.setPinToken(uvToken, req.PinUvAuthProtocol, req.Permissions, req.RpID, true)
 
 	encryptedToken, err := pinprotocol.EncryptForProtocol(req.PinUvAuthProtocol, sharedSecret, uvToken)
 	if err != nil {
@@ -1214,25 +1227,37 @@ func isSupportedPinProtocol(proto int) bool {
 // for a privileged (token-gated) request, enforcing protocol, token expiry,
 // permission bitmask, and optional RP ID binding, using constant-time comparison
 // on the derived HMAC to avoid a timing oracle.
-func (s *server) verifyPinToken(proto int, message, pinUvAuthParam []byte, requiredPerm int, rpID string) bool {
-	tok := s.getPinToken()
+func (s *server) verifyPinToken(proto int, message, pinUvAuthParam []byte, requiredPerm int, rpID string) (bool, bool) {
+	s.pinTokenMu.Lock()
+	defer s.pinTokenMu.Unlock()
+
+	tok := s.pinToken
 	if len(tok.value) == 0 || len(pinUvAuthParam) == 0 || tok.protocol != proto {
-		return false
+		return false, false
 	}
 	if time.Now().After(tok.expiresAt) {
-		return false
+		return false, false
 	}
 	if tok.permissions&requiredPerm == 0 {
-		return false
+		return false, false
 	}
 	if tok.rpID != "" && rpID != "" && tok.rpID != rpID {
-		return false
+		return false, false
 	}
 	if tok.rpID != "" && (requiredPerm == ctap2.PermMakeCredential || requiredPerm == ctap2.PermGetAssertion) && rpID == "" {
-		return false
+		return false, false
 	}
 	expected := pinprotocol.AuthenticateForProtocol(proto, tok.value, message)
-	return len(expected) > 0 && subtle.ConstantTimeCompare(expected, pinUvAuthParam) == 1
+	if len(expected) == 0 || subtle.ConstantTimeCompare(expected, pinUvAuthParam) != 1 {
+		return false, false
+	}
+
+	upSatisfied := false
+	if tok.fromInternalUV && !tok.upConsumed && time.Since(tok.issuedAt) <= internalUVUPWindow {
+		s.pinToken.upConsumed = true
+		upSatisfied = true
+	}
+	return true, upSatisfied
 }
 
 // handleReset implements CTAP2 authenticatorReset (0x07): after explicit

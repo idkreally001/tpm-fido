@@ -148,7 +148,7 @@ func (s *server) handleCtlRequest(method string, params json.RawMessage) (interf
 		if err := validatePIN(p.NewPIN); err != nil {
 			return nil, err
 		}
-		if err := s.pins.SetPIN(pinprotocol.HashPIN(p.NewPIN)); err != nil {
+		if err := s.pins.SetPINWithLen(pinprotocol.HashPIN(p.NewPIN), len([]rune(p.NewPIN))); err != nil {
 			return nil, err
 		}
 		return struct{}{}, nil
@@ -171,7 +171,7 @@ func (s *server) handleCtlRequest(method string, params json.RawMessage) (interf
 		if err := validatePIN(p.NewPIN); err != nil {
 			return nil, err
 		}
-		if err := s.pins.SetPIN(pinprotocol.HashPIN(p.NewPIN)); err != nil {
+		if err := s.pins.SetPINWithLen(pinprotocol.HashPIN(p.NewPIN), len([]rune(p.NewPIN))); err != nil {
 			return nil, err
 		}
 		// Any previously issued CTAP2 pinUvAuthToken is invalidated by a

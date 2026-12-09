@@ -106,35 +106,42 @@ type server struct {
 
 const (
 	pinTokenTTL           = 5 * time.Minute
+	internalUVUPWindow    = 30 * time.Second
 	getAssertionCursorTTL = 30 * time.Second
 )
 
 type pinTokenState struct {
-	value       []byte
-	protocol    int
-	permissions int
-	rpID        string
-	expiresAt   time.Time
+	value          []byte
+	protocol       int
+	permissions    int
+	rpID           string
+	fromInternalUV bool
+	upConsumed     bool
+	issuedAt       time.Time
+	expiresAt      time.Time
 }
 
-func (s *server) setPinToken(tok []byte, protocol, permissions int, rpID string) {
+func (s *server) setPinToken(tok []byte, protocol, permissions int, rpID string, fromInternalUV bool) {
 	s.pinTokenMu.Lock()
 	if len(tok) == 0 {
 		s.pinToken = pinTokenState{}
 	} else {
+		now := time.Now()
 		s.pinToken = pinTokenState{
-			value:       append([]byte(nil), tok...),
-			protocol:    protocol,
-			permissions: permissions,
-			rpID:        rpID,
-			expiresAt:   time.Now().Add(pinTokenTTL),
+			value:          append([]byte(nil), tok...),
+			protocol:       protocol,
+			permissions:    permissions,
+			rpID:           rpID,
+			fromInternalUV: fromInternalUV,
+			issuedAt:       now,
+			expiresAt:      now.Add(pinTokenTTL),
 		}
 	}
 	s.pinTokenMu.Unlock()
 }
 
 func (s *server) clearPinToken() {
-	s.setPinToken(nil, 0, 0, "")
+	s.setPinToken(nil, 0, 0, "", false)
 }
 
 func (s *server) getPinToken() pinTokenState {
