@@ -221,6 +221,11 @@ func (s *server) handleCtlRequest(method string, params json.RawMessage) (interf
 		if err := s.pins.Clear(); err != nil {
 			return nil, err
 		}
+		if s.blobs != nil {
+			if err := s.blobs.Clear(); err != nil {
+				return nil, err
+			}
+		}
 		s.clearPinToken()
 		s.getAssertionCursorMu.Lock()
 		s.getAssertionCursor = getAssertionCursor{}

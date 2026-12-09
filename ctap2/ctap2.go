@@ -34,6 +34,7 @@ const (
 	CmdReset                       = 0x07
 	CmdGetNextAssertion            = 0x08
 	CmdCredentialManagement        = 0x0A
+	CmdLargeBlobs                  = 0x0C
 	CmdCredentialManagementPreview = 0x41
 )
 
@@ -68,8 +69,17 @@ const (
 	StatusPinNotSet              byte = 0x35 // No PIN configured
 	StatusPinRequired            byte = 0x36 // pinUvAuthParam was required but not supplied at all
 	StatusPinPolicyViolation     byte = 0x37 // PIN does not meet policy requirements (e.g. min 4 bytes)
+	StatusRequestTooLarge        byte = 0x39
+	StatusIntegrityFailure       byte = 0x3E
 	StatusUnauthorizedPermission byte = 0x40
 	StatusOther                  byte = 0x7F
+)
+
+// CTAP 2.1 extension limits.
+const (
+	MaxCredBlobLength           = 32
+	MinPINLength                = 4
+	MaxSerializedLargeBlobArray = 4096
 )
 
 // CTAP 2.1 credProtect policy levels (§12.1).
@@ -84,7 +94,8 @@ const (
 	PermMakeCredential       = 0x01 // mc
 	PermGetAssertion         = 0x02 // ga
 	PermCredentialManagement = 0x04 // cm
-	PermSupportedMask        = PermMakeCredential | PermGetAssertion | PermCredentialManagement
+	PermLargeBlobWrite       = 0x10 // lbw
+	PermSupportedMask        = PermMakeCredential | PermGetAssertion | PermCredentialManagement | PermLargeBlobWrite
 )
 
 // arbitrary but fixed AAGUID identifying this authenticator model.
@@ -95,11 +106,14 @@ var AAGUID = [16]byte{
 }
 
 type getInfoResponse struct {
-	Versions           []string        `cbor:"1,keyasint"`
-	Extensions         []string        `cbor:"2,keyasint,omitempty"`
-	AAGUID             []byte          `cbor:"3,keyasint"`
-	Options            map[string]bool `cbor:"4,keyasint"`
-	PinUvAuthProtocols []int           `cbor:"6,keyasint"`
+	Versions                   []string        `cbor:"1,keyasint"`
+	Extensions                 []string        `cbor:"2,keyasint,omitempty"`
+	AAGUID                     []byte          `cbor:"3,keyasint"`
+	Options                    map[string]bool `cbor:"4,keyasint"`
+	PinUvAuthProtocols         []int           `cbor:"6,keyasint"`
+	MinPINLength               int             `cbor:"13,keyasint,omitempty"`
+	MaxCredBlobLength          int             `cbor:"15,keyasint,omitempty"`
+	MaxSerializedLargeBlobArray int            `cbor:"19,keyasint,omitempty"`
 }
 
 // EncodeGetInfoResponse builds the authenticatorGetInfo CBOR response body.
@@ -130,8 +144,9 @@ func EncodeGetInfoResponse(clientPinSet, internalUV bool) ([]byte, error) {
 		"rk":        true,
 		"up":        true,
 		"plat":      false,
-		"clientPin": clientPinSet,
-		"credMgmt":  true,
+		"clientPin":  clientPinSet,
+		"credMgmt":   true,
+		"largeBlobs": true,
 	}
 	if helloMode {
 		versions = append(versions, "FIDO_2_1")
@@ -140,11 +155,14 @@ func EncodeGetInfoResponse(clientPinSet, internalUV bool) ([]byte, error) {
 	}
 
 	resp := getInfoResponse{
-		Versions:           versions,
-		Extensions:         []string{"credProtect", "hmac-secret"},
-		AAGUID:             AAGUID[:],
-		Options:            options,
-		PinUvAuthProtocols: []int{2, 1},
+		Versions:                    versions,
+		Extensions:                  []string{"credBlob", "credProtect", "hmac-secret", "largeBlobKey", "minPinLength"},
+		AAGUID:                      AAGUID[:],
+		Options:                     options,
+		PinUvAuthProtocols:          []int{2, 1},
+		MinPINLength:                MinPINLength,
+		MaxCredBlobLength:           MaxCredBlobLength,
+		MaxSerializedLargeBlobArray: MaxSerializedLargeBlobArray,
 	}
 	return ctap2EncMode.Marshal(resp)
 }
@@ -175,6 +193,10 @@ type MakeCredentialRequest struct {
 	ExcludeList       [][]byte
 	HmacSecret        bool
 	CredProtect       int
+	CredBlob          []byte
+	HasCredBlob       bool
+	MinPinLength      bool
+	LargeBlobKey      bool
 	ResidentKey       bool
 	UserVerification  bool
 	PinUvAuthParam    []byte
@@ -221,6 +243,18 @@ func DecodeMakeCredentialRequest(body []byte) (*MakeCredentialRequest, error) {
 	if req.Extensions != nil {
 		if v, ok := req.Extensions["hmac-secret"].(bool); ok && v {
 			out.HmacSecret = true
+		}
+		if v, ok := req.Extensions["minPinLength"].(bool); ok && v {
+			out.MinPinLength = true
+		}
+		if v, ok := req.Extensions["largeBlobKey"].(bool); ok && v {
+			out.LargeBlobKey = true
+		}
+		if rawBlob, exists := req.Extensions["credBlob"]; exists {
+			out.HasCredBlob = true
+			if b, ok := rawBlob.([]byte); ok {
+				out.CredBlob = b
+			}
 		}
 		if rawCP, exists := req.Extensions["credProtect"]; exists {
 			switch v := rawCP.(type) {
@@ -355,14 +389,21 @@ func pad32(b []byte) []byte {
 }
 
 type makeCredentialResponse struct {
-	Fmt      string                 `cbor:"1,keyasint"`
-	AuthData []byte                 `cbor:"2,keyasint"`
-	AttStmt  map[string]interface{} `cbor:"3,keyasint"`
+	Fmt          string                 `cbor:"1,keyasint"`
+	AuthData     []byte                 `cbor:"2,keyasint"`
+	AttStmt      map[string]interface{} `cbor:"3,keyasint"`
+	LargeBlobKey []byte                 `cbor:"5,keyasint,omitempty"`
 }
 
 // EncodeMakeCredentialResponse builds the CBOR attestationObject response
 // body for authenticatorMakeCredential, using packed self-attestation.
 func EncodeMakeCredentialResponse(authData []byte, sig []byte, attestationCertDER []byte) ([]byte, error) {
+	return EncodeMakeCredentialResponseWithLargeBlobKey(authData, sig, attestationCertDER, nil)
+}
+
+// EncodeMakeCredentialResponseWithLargeBlobKey builds the CBOR
+// attestationObject response body, optionally including largeBlobKey (field 5).
+func EncodeMakeCredentialResponseWithLargeBlobKey(authData []byte, sig []byte, attestationCertDER []byte, largeBlobKey []byte) ([]byte, error) {
 	resp := makeCredentialResponse{
 		Fmt:      "packed",
 		AuthData: authData,
@@ -371,6 +412,7 @@ func EncodeMakeCredentialResponse(authData []byte, sig []byte, attestationCertDE
 			"sig": sig,
 			"x5c": []interface{}{attestationCertDER},
 		},
+		LargeBlobKey: largeBlobKey,
 	}
 	return ctap2EncMode.Marshal(resp)
 }
@@ -405,6 +447,8 @@ type GetAssertionRequest struct {
 	ClientDataHash    []byte
 	AllowList         [][]byte
 	HmacSecret        *HmacSecretInput
+	GetCredBlob       bool
+	LargeBlobKey      bool
 	UserPresence      bool
 	UserVerification  bool
 	PinUvAuthParam    []byte
@@ -458,6 +502,18 @@ func DecodeGetAssertionRequest(body []byte) (*GetAssertionRequest, error) {
 			PinUvAuthProtocol: proto,
 		}
 	}
+	if raw, ok := req.Extensions["credBlob"]; ok && len(raw) > 0 {
+		var b bool
+		if err := cbor.Unmarshal(raw, &b); err == nil && b {
+			out.GetCredBlob = true
+		}
+	}
+	if raw, ok := req.Extensions["largeBlobKey"]; ok && len(raw) > 0 {
+		var b bool
+		if err := cbor.Unmarshal(raw, &b); err == nil && b {
+			out.LargeBlobKey = true
+		}
+	}
 	if req.Options != nil {
 		if up, ok := req.Options["up"]; ok {
 			out.UserPresence = up
@@ -474,20 +530,23 @@ type getAssertionResponse struct {
 	Signature           []byte         `cbor:"3,keyasint"`
 	User                *userEntity    `cbor:"4,keyasint,omitempty"`
 	NumberOfCredentials int            `cbor:"5,keyasint,omitempty"`
+	LargeBlobKey        []byte         `cbor:"7,keyasint,omitempty"`
 }
 
 // EncodeGetAssertionResponse builds the CBOR response body for
-// authenticatorGetAssertion. userHandle must be populated for discoverable
-// (resident) credentials per the WebAuthn spec; the user (field 4) is
-// omitted entirely when userID is empty, since CTAP2 requires it be absent
-// rather than present-with-null for non-discoverable assertions.
-// numberOfCredentials (>1) indicates multiple resident accounts are available,
-// prompting the client to request remaining assertions via getNextAssertion.
+// authenticatorGetAssertion.
 func EncodeGetAssertionResponse(credID []byte, authData []byte, sig []byte, userID []byte, userName, userDisplayName string, numberOfCredentials int) ([]byte, error) {
+	return EncodeGetAssertionResponseWithLargeBlobKey(credID, authData, sig, userID, userName, userDisplayName, numberOfCredentials, nil)
+}
+
+// EncodeGetAssertionResponseWithLargeBlobKey builds the CBOR response body for
+// authenticatorGetAssertion, optionally including largeBlobKey (field 7).
+func EncodeGetAssertionResponseWithLargeBlobKey(credID []byte, authData []byte, sig []byte, userID []byte, userName, userDisplayName string, numberOfCredentials int, largeBlobKey []byte) ([]byte, error) {
 	resp := getAssertionResponse{
-		Credential: credDescriptor{Type: "public-key", ID: credID},
-		AuthData:   authData,
-		Signature:  sig,
+		Credential:   credDescriptor{Type: "public-key", ID: credID},
+		AuthData:     authData,
+		Signature:    sig,
+		LargeBlobKey: largeBlobKey,
 	}
 	if len(userID) > 0 {
 		resp.User = &userEntity{
@@ -771,4 +830,45 @@ type clientPINGetUVRetriesResponse struct {
 func EncodeClientPINUVRetriesResponse(retriesLeft int) ([]byte, error) {
 	resp := clientPINGetUVRetriesResponse{UVRetries: retriesLeft}
 	return ctap2EncMode.Marshal(resp)
+}
+
+// LargeBlobsRequest is the decoded CTAP 2.1 authenticatorLargeBlobs request (§6.10).
+type LargeBlobsRequest struct {
+	Get               int    `cbor:"1,keyasint,omitempty"`
+	Set               []byte `cbor:"2,keyasint,omitempty"`
+	Offset            int    `cbor:"3,keyasint,omitempty"`
+	Length            int    `cbor:"4,keyasint,omitempty"`
+	PinUvAuthParam    []byte `cbor:"5,keyasint,omitempty"`
+	PinUvAuthProtocol int    `cbor:"6,keyasint,omitempty"`
+}
+
+func DecodeLargeBlobsRequest(body []byte) (*LargeBlobsRequest, error) {
+	var req LargeBlobsRequest
+	if err := cbor.Unmarshal(body, &req); err != nil {
+		return nil, fmt.Errorf("decode largeBlobs params: %w", err)
+	}
+	return &req, nil
+}
+
+type largeBlobsResponse struct {
+	Config []byte `cbor:"1,keyasint"`
+}
+
+func EncodeLargeBlobsResponse(config []byte) ([]byte, error) {
+	return ctap2EncMode.Marshal(largeBlobsResponse{Config: config})
+}
+
+// LargeBlobsAuthMessage builds the CTAP 2.1 §6.10.3 pinUvAuthParam message:
+// 32*0xFF || 0x0c || 0x00 || uint32LE(offset) || SHA256(set).
+func LargeBlobsAuthMessage(offset int, set []byte) []byte {
+	msg := make([]byte, 32+2+4+32)
+	for i := 0; i < 32; i++ {
+		msg[i] = 0xff
+	}
+	msg[32] = 0x0c
+	msg[33] = 0x00
+	binary.LittleEndian.PutUint32(msg[34:38], uint32(offset))
+	sum := sha256.Sum256(set)
+	copy(msg[38:], sum[:])
+	return msg
 }

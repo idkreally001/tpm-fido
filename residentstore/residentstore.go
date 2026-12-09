@@ -26,6 +26,8 @@ type Credential struct {
 	KeyHandle       []byte `json:"key_handle"`
 	SignCount       uint32 `json:"sign_count"`
 	CredProtect     int    `json:"cred_protect,omitempty"`
+	CredBlob        []byte `json:"cred_blob,omitempty"`
+	LargeBlobKey    []byte `json:"large_blob_key,omitempty"`
 }
 
 type Store struct {

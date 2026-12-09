@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/psanford/tpm-fido/attestation"
+	"github.com/psanford/tpm-fido/blobstore"
 	"github.com/psanford/tpm-fido/ctlsocket"
 	"github.com/psanford/tpm-fido/fidoauth"
 	"github.com/psanford/tpm-fido/fidohid"
@@ -53,6 +54,11 @@ type server struct {
 	signer   Signer
 	resident *residentstore.Store
 	pins     *pinstore.Store
+	blobs    *blobstore.Store
+
+	largeBlobMu          sync.Mutex
+	largeBlobBuf         []byte
+	largeBlobExpectedLen int
 
 	// uvcfg holds user toggles, notably internal-UV ("Hello mode"). Read on
 	// every getInfo so the tray can flip it live.
@@ -166,6 +172,8 @@ type getAssertionCursor struct {
 	hmacProtocol     int
 	hmacSalt1        []byte
 	hmacSalt2        []byte
+	getCredBlob      bool
+	largeBlobKey     bool
 	creds            []residentstore.Credential
 	credIdx          int
 	deadline         time.Time
@@ -215,6 +223,12 @@ func newServer() *server {
 		panic(err)
 	}
 	s.pins = pins
+
+	blobs, err := blobstore.OpenWithKey("", storageKey)
+	if err != nil {
+		panic(err)
+	}
+	s.blobs = blobs
 
 	ka, err := pinprotocol.NewKeyAgreement()
 	if err != nil {

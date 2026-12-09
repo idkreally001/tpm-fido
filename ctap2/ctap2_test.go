@@ -488,13 +488,23 @@ func TestEncodeGetInfoAdvertisesHmacSecret(t *testing.T) {
 		t.Fatal(err)
 	}
 	var decoded struct {
-		Extensions []string `cbor:"2,keyasint"`
+		Extensions []string        `cbor:"2,keyasint"`
+		Options    map[string]bool `cbor:"4,keyasint"`
 	}
 	if err := cbor.Unmarshal(body, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if len(decoded.Extensions) != 2 || decoded.Extensions[0] != "credProtect" || decoded.Extensions[1] != "hmac-secret" {
-		t.Fatalf("got Extensions=%v, want [credProtect hmac-secret]", decoded.Extensions)
+	want := []string{"credBlob", "credProtect", "hmac-secret", "largeBlobKey", "minPinLength"}
+	if len(decoded.Extensions) != len(want) {
+		t.Fatalf("got Extensions=%v, want %v", decoded.Extensions, want)
+	}
+	for i, w := range want {
+		if decoded.Extensions[i] != w {
+			t.Fatalf("Extensions[%d]=%q, want %q", i, decoded.Extensions[i], w)
+		}
+	}
+	if !decoded.Options["largeBlobs"] {
+		t.Fatal("expected largeBlobs=true in getInfo options")
 	}
 }
 
@@ -605,5 +615,40 @@ func TestDecodeMakeCredentialCredProtect(t *testing.T) {
 				t.Errorf("got CredProtect=%d, want %d", decoded.CredProtect, tc.want)
 			}
 		})
+	}
+}
+
+func TestDecodeLargeBlobsAndExtensions(t *testing.T) {
+	mc := makeCredentialCbor{
+		ClientDataHash: bytes.Repeat([]byte{1}, 32),
+		RP:             rpEntity{ID: "example.com"},
+		User:           userEntity{ID: []byte("user1")},
+		Extensions: map[string]interface{}{
+			"credBlob":     []byte("tenant-123"),
+			"minPinLength": true,
+			"largeBlobKey": true,
+		},
+	}
+	mcBody, _ := cbor.Marshal(mc)
+	decMC, err := DecodeMakeCredentialRequest(mcBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !decMC.HasCredBlob || string(decMC.CredBlob) != "tenant-123" || !decMC.MinPinLength || !decMC.LargeBlobKey {
+		t.Fatalf("unexpected decoded MakeCredential extensions: %+v", decMC)
+	}
+
+	lbReq, _ := cbor.Marshal(LargeBlobsRequest{Get: 64, Offset: 0})
+	decLB, err := DecodeLargeBlobsRequest(lbReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decLB.Get != 64 || decLB.Offset != 0 {
+		t.Fatalf("unexpected decoded LargeBlobsRequest: %+v", decLB)
+	}
+
+	msg := LargeBlobsAuthMessage(0, []byte{0x80})
+	if len(msg) != 70 {
+		t.Fatalf("expected 70-byte LargeBlobsAuthMessage, got %d", len(msg))
 	}
 }

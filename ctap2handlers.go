@@ -56,6 +56,9 @@ func (s *server) handleCbor(parentCtx context.Context, token *fidohid.SoftToken,
 	case ctap2.CmdClientPIN:
 		s.handleClientPIN(parentCtx, token, evt, body)
 
+	case ctap2.CmdLargeBlobs:
+		s.handleLargeBlobs(parentCtx, token, evt, body)
+
 	case ctap2.CmdReset:
 		s.handleReset(parentCtx, token, evt)
 
@@ -224,13 +227,29 @@ func (s *server) handleMakeCredential(parentCtx context.Context, token *fidohid.
 	// the pinentry presence tap -- UV must never be reported true unless a
 	// PIN was genuinely verified for this request.
 	var extOut map[string]interface{}
-	if req.HmacSecret || req.CredProtect > 0 {
+	if req.HmacSecret || req.CredProtect > 0 || req.HasCredBlob || req.MinPinLength {
 		extOut = make(map[string]interface{})
 		if req.HmacSecret {
 			extOut["hmac-secret"] = true
 		}
 		if req.CredProtect > 0 {
 			extOut["credProtect"] = req.CredProtect
+		}
+		if req.HasCredBlob {
+			extOut["credBlob"] = req.ResidentKey && len(req.CredBlob) > 0 && len(req.CredBlob) <= ctap2.MaxCredBlobLength
+		}
+		if req.MinPinLength {
+			extOut["minPinLength"] = ctap2.MinPINLength
+		}
+	}
+
+	var largeBlobKey []byte
+	if req.LargeBlobKey && req.ResidentKey {
+		largeBlobKey = make([]byte, 32)
+		if _, err := rand.Read(largeBlobKey); err != nil {
+			log.Printf("generate largeBlobKey err: %s", err)
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
+			return
 		}
 	}
 	var initialSignCount uint32
@@ -254,7 +273,7 @@ func (s *server) handleMakeCredential(parentCtx context.Context, token *fidohid.
 		return
 	}
 
-	resp, err := ctap2.EncodeMakeCredentialResponse(authData, sig, attestation.CertDer)
+	resp, err := ctap2.EncodeMakeCredentialResponseWithLargeBlobKey(authData, sig, attestation.CertDer, largeBlobKey)
 	if err != nil {
 		log.Printf("EncodeMakeCredentialResponse err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -270,6 +289,10 @@ func (s *server) handleMakeCredential(parentCtx context.Context, token *fidohid.
 			UserDisplayName: req.User.DisplayName,
 			KeyHandle:       keyHandle,
 			CredProtect:     req.CredProtect,
+			LargeBlobKey:    largeBlobKey,
+		}
+		if len(req.CredBlob) > 0 && len(req.CredBlob) <= ctap2.MaxCredBlobLength {
+			cred.CredBlob = req.CredBlob
 		}
 		if err := s.resident.Put(cred); err != nil {
 			log.Printf("persist resident credential err: %s", err)
@@ -330,6 +353,8 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 	var numCredentials int
 	var creds []residentstore.Credential
 	var isResident bool
+	var credBlob []byte
+	var largeBlobKey []byte
 
 	if len(req.AllowList) > 0 {
 		// Non-discoverable flow: the RP handed us one or more candidate
@@ -338,19 +363,23 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 		// dummy signature -- same technique handleAuthenticate uses for
 		// the U2F path -- and use the first one this signer recognizes,
 		// rather than blindly assuming AllowList[0] is ours.
-		residentByID := make(map[string]int)
+		residentByID := make(map[string]residentstore.Credential)
 		for _, rc := range s.resident.ByRPID(req.RPID) {
-			residentByID[string(rc.CredentialID)] = rc.CredProtect
+			residentByID[string(rc.CredentialID)] = rc
 		}
 		dummySig := sha256.Sum256([]byte("meticulously-Bacardi"))
 		for _, cand := range req.AllowList {
-			cp, residentMatch := residentByID[string(cand)]
-			if residentMatch && !isAllowedByCredProtect(cp, true, userVerified) {
+			rc, residentMatch := residentByID[string(cand)]
+			if residentMatch && !isAllowedByCredProtect(rc.CredProtect, true, userVerified) {
 				continue
 			}
 			if _, err := s.signer.SignASN1(cand, rpIDHash[:], dummySig[:]); err == nil {
 				credID = cand
 				isResident = residentMatch
+				if residentMatch {
+					credBlob = rc.CredBlob
+					largeBlobKey = rc.LargeBlobKey
+				}
 				break
 			}
 		}
@@ -378,6 +407,8 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 		userDisplayName = cred.UserDisplayName
 		numCredentials = len(creds)
 		isResident = true
+		credBlob = cred.CredBlob
+		largeBlobKey = cred.LargeBlobKey
 	}
 
 	var hmacSharedSecret, hmacSalt1, hmacSalt2 []byte
@@ -477,6 +508,8 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 			hmacProtocol:     hmacProto,
 			hmacSalt1:        hmacSalt1,
 			hmacSalt2:        hmacSalt2,
+			getCredBlob:      req.GetCredBlob,
+			largeBlobKey:     req.LargeBlobKey,
 			creds:            creds,
 			credIdx:          1,
 			deadline:         time.Now().Add(getAssertionCursorTTL),
@@ -515,6 +548,12 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 		}
 		extOut = map[string]interface{}{"hmac-secret": encOut}
 	}
+	if req.GetCredBlob && len(credBlob) > 0 {
+		if extOut == nil {
+			extOut = make(map[string]interface{})
+		}
+		extOut["credBlob"] = credBlob
+	}
 
 	authData, err := ctap2.BuildAuthDataWithExtensions(req.RPID, req.UserPresence, userVerified, signCount, nil, nil, nil, extOut)
 	if err != nil {
@@ -533,7 +572,11 @@ func (s *server) handleGetAssertion(parentCtx context.Context, token *fidohid.So
 		return
 	}
 
-	resp, err := ctap2.EncodeGetAssertionResponse(credID, authData, sig, userID, userName, userDisplayName, numCredentials)
+	var respLargeBlobKey []byte
+	if req.LargeBlobKey && len(largeBlobKey) == 32 {
+		respLargeBlobKey = largeBlobKey
+	}
+	resp, err := ctap2.EncodeGetAssertionResponseWithLargeBlobKey(credID, authData, sig, userID, userName, userDisplayName, numCredentials, respLargeBlobKey)
 	if err != nil {
 		log.Printf("EncodeGetAssertionResponse err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -572,6 +615,8 @@ func (s *server) handleGetNextAssertion(parentCtx context.Context, token *fidohi
 	hmacProto := s.getAssertionCursor.hmacProtocol
 	hmacSalt1 := s.getAssertionCursor.hmacSalt1
 	hmacSalt2 := s.getAssertionCursor.hmacSalt2
+	wantCredBlob := s.getAssertionCursor.getCredBlob
+	wantLargeBlobKey := s.getAssertionCursor.largeBlobKey
 
 	if curIdx >= total {
 		s.getAssertionCursor = getAssertionCursor{}
@@ -603,6 +648,12 @@ func (s *server) handleGetNextAssertion(parentCtx context.Context, token *fidohi
 		}
 		extOut = map[string]interface{}{"hmac-secret": encOut}
 	}
+	if wantCredBlob && len(cred.CredBlob) > 0 {
+		if extOut == nil {
+			extOut = make(map[string]interface{})
+		}
+		extOut["credBlob"] = cred.CredBlob
+	}
 
 	authData, err := ctap2.BuildAuthDataWithExtensions(rpID, userPresence, userVerified, signCount, nil, nil, nil, extOut)
 	if err != nil {
@@ -621,7 +672,11 @@ func (s *server) handleGetNextAssertion(parentCtx context.Context, token *fidohi
 		return
 	}
 
-	resp, err := ctap2.EncodeGetAssertionResponse(cred.CredentialID, authData, sig, cred.UserID, cred.UserName, cred.UserDisplayName, 0)
+	var respLargeBlobKey []byte
+	if wantLargeBlobKey && len(cred.LargeBlobKey) == 32 {
+		respLargeBlobKey = cred.LargeBlobKey
+	}
+	resp, err := ctap2.EncodeGetAssertionResponseWithLargeBlobKey(cred.CredentialID, authData, sig, cred.UserID, cred.UserName, cred.UserDisplayName, 0, respLargeBlobKey)
 	if err != nil {
 		log.Printf("EncodeGetAssertionResponse (next) err: %s", err)
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
@@ -1321,6 +1376,9 @@ func (s *server) handleReset(parentCtx context.Context, token *fidohid.SoftToken
 		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
 		return
 	}
+	if s.blobs != nil {
+		_ = s.blobs.Clear()
+	}
 	s.clearPinToken()
 	s.getAssertionCursorMu.Lock()
 	s.getAssertionCursor = getAssertionCursor{}
@@ -1331,6 +1389,96 @@ func (s *server) handleReset(parentCtx context.Context, token *fidohid.SoftToken
 
 	log.Printf("authenticatorReset complete")
 	token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusSuccess)
+}
+
+// handleLargeBlobs implements CTAP 2.1 authenticatorLargeBlobs (0x0C, §6.10).
+func (s *server) handleLargeBlobs(parentCtx context.Context, token *fidohid.SoftToken, evt fidohid.AuthEvent, body []byte) {
+	req, err := ctap2.DecodeLargeBlobsRequest(body)
+	if err != nil {
+		log.Printf("decode largeBlobs err: %s", err)
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
+		return
+	}
+
+	if req.Get > 0 {
+		data := s.blobs.Get()
+		if req.Offset < 0 || req.Offset > len(data) {
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
+			return
+		}
+		end := req.Offset + req.Get
+		if end > len(data) {
+			end = len(data)
+		}
+		resp, err := ctap2.EncodeLargeBlobsResponse(data[req.Offset:end])
+		if err != nil {
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
+			return
+		}
+		token.WriteCborResponse(parentCtx, evt, resp, ctap2.StatusSuccess)
+		return
+	}
+
+	if len(req.Set) > 0 {
+		if s.pins.IsSet() {
+			if !isSupportedPinProtocol(req.PinUvAuthProtocol) {
+				token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
+				return
+			}
+			msg := ctap2.LargeBlobsAuthMessage(req.Offset, req.Set)
+			ok, _ := s.verifyPinToken(req.PinUvAuthProtocol, msg, req.PinUvAuthParam, ctap2.PermLargeBlobWrite, "", false)
+			if !ok {
+				token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusPinAuthInvalid)
+				return
+			}
+		}
+
+		s.largeBlobMu.Lock()
+		defer s.largeBlobMu.Unlock()
+
+		if req.Offset == 0 {
+			if req.Length < 17 {
+				token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
+				return
+			}
+			if req.Length > ctap2.MaxSerializedLargeBlobArray {
+				token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusRequestTooLarge)
+				return
+			}
+			s.largeBlobBuf = make([]byte, 0, req.Length)
+			s.largeBlobExpectedLen = req.Length
+		}
+
+		if req.Offset != len(s.largeBlobBuf) || len(s.largeBlobBuf)+len(req.Set) > s.largeBlobExpectedLen {
+			s.largeBlobBuf = nil
+			s.largeBlobExpectedLen = 0
+			token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusInvalidParameter)
+			return
+		}
+
+		s.largeBlobBuf = append(s.largeBlobBuf, req.Set...)
+		if len(s.largeBlobBuf) == s.largeBlobExpectedLen {
+			buf := s.largeBlobBuf
+			s.largeBlobBuf = nil
+			s.largeBlobExpectedLen = 0
+
+			sum := sha256.Sum256(buf[:len(buf)-16])
+			if subtle.ConstantTimeCompare(sum[:16], buf[len(buf)-16:]) != 1 {
+				token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusIntegrityFailure)
+				return
+			}
+			if err := s.blobs.Set(buf); err != nil {
+				log.Printf("largeBlobs persist err: %s", err)
+				token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusOther)
+				return
+			}
+		}
+
+		token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusSuccess)
+		return
+	}
+
+	token.WriteCborResponse(parentCtx, evt, nil, ctap2.StatusMissingParameter)
 }
 
 func isAllowedByCredProtect(credProtect int, hasAllowList, userVerified bool) bool {
